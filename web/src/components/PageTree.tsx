@@ -43,10 +43,11 @@ function PageNode({ jobId, node }: { jobId: string; node: TreeNode }) {
             {(node.domainLinkRatio * 100).toFixed(1)}% ({node.internalLinks}/{node.totalLinks})
           </span>
         )}
-        {node.httpStatus !== null && (node.status === 'Failed' || node.httpStatus >= 400) && (
-          <span className="node-error">HTTP {node.httpStatus}</span>
+        {node.error ? (
+          <span className="node-error">{node.error}</span>
+        ) : (
+          node.httpStatus !== null && node.httpStatus >= 400 && <span className="node-error">HTTP {node.httpStatus}</span>
         )}
-        {node.error && <span className="node-error">{node.error}</span>}
         {node.totalLinks > 0 && (
           <button type="button" className="link-button" onClick={() => setShowLinks((v) => !v)}>
             {showLinks ? 'hide links' : 'links'}
@@ -81,6 +82,10 @@ function PageLinksList({ jobId, pageId }: { jobId: string; pageId: string }) {
 
   return (
     <ul className="links">
+      <li className="muted">
+        Outgoing links found on this page. Internal links are crawled and appear as child pages below; external
+        links count toward the ratio but are not followed.
+      </li>
       {data.links.map((link, i) => (
         <li key={`${i}-${link.url}`}>
           <span className={`tag ${link.isInternal ? 'tag-internal' : 'tag-external'}`}>

@@ -482,3 +482,6 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Local launch profiles (random ports, not used by docker compose or the README)
+**/Properties/launchSettings.json

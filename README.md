@@ -230,6 +230,8 @@ The original plan, with the time budget, the parallel tracks and the cut order, 
   shorter path is found ([DESIGN.md – Page depth](docs/DESIGN.md#page-depth-and-the-shortest-path)).
 - Trailing-slash variants (`/a` vs `/a/`) are different pages. A page reached through a redirect is stored under the
   requested URL.
+- **A redirect from `https` to `http` is not followed**, so such a page fails with `HTTP 301`. The .NET handler
+  refuses that redirect by design ([DESIGN.md – cause and proposed fix](docs/DESIGN.md#redirects-from-https-to-http)).
 - Cancel takes effect between pages: requests already in flight finish, and their results are discarded.
 - Behind a TLS-intercepting proxy, HTTPS pages fail with an SSL error, because the container trusts only public CAs.
 - The API applies migrations at startup. This is fine here, but not for multi-instance deployments.

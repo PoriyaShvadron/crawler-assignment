@@ -51,7 +51,8 @@ stalled-job recovery work, the SQL model, and what the tests cover. The README h
 - URLs longer than 2000 characters are ignored: such a link is not counted as an outgoing link, and such a start URL
   is rejected with a `400`. URLs are index keys, and PostgreSQL refuses index entries above about 2.7 KB.
 - HTTP: 10 s timeout per attempt, up to 3 retries with exponential backoff and jitter on 5xx, 408, 429, network errors
-  and timeouts; 60 s overall; at most 5 redirects.
+  and timeouts; 60 s overall; at most 5 redirects. A redirect from `https` to `http` is not followed, and the page
+  fails with `HTTP 301` ([details and proposed fix](#redirects-from-https-to-http)).
 - A page that cannot be fetched is recorded as `Failed` and the job carries on. If the **start** page cannot be crawled
   the job becomes `Failed` with the reason.
 - **SSRF guard.** The worker never connects to loopback, private (RFC 1918, unique-local), link-local (incl. the
@@ -274,3 +275,95 @@ document order.
 Covered by `ShortestPathDepthTests`, which control the delivery order: a queued page is lowered, a crawled page is
 lowered and its unfollowed link is queued, the change spreads through two crawled levels, the page budget and a
 duplicate delivery are respected, and a longer path changes nothing.
+
+## Redirects from HTTPS to HTTP
+
+**Status:** known limitation, not fixed. It is unrelated to the page-depth change above.
+
+**Symptom.** In a crawl of `iana.org` (13 December 2026), four pages ended as `Failed` with `HTTP 301`, although a
+browser opens all four. Every other redirect in that crawl was followed.
+
+**Cause.** Two behaviours meet:
+
+1. *The .NET handler refuses this one kind of redirect.* The worker's `SocketsHttpHandler` has
+   `AllowAutoRedirect = true` (`Program.cs`), but .NET does not follow a redirect from `https` to `http`, whatever
+   that setting says. This is deliberate: following it would silently move a request that started encrypted onto an
+   unencrypted connection. The handler does not throw. It stops and returns the `301` response to the caller.
+2. *The fetcher treats every non-2xx response as a failure.* `HttpPageFetcher.FetchAsync` returns
+   `FetchResult.Failure($"HTTP {status}")` when `IsSuccessStatusCode` is false, so the `301` that was handed back
+   becomes the page's error.
+
+The stored URL is not always the one that answered `301`. Three of the four pages were requested over `http`. Their
+first redirect (`http` → `https`) was followed, and the *second* one (`https` → `http`) was refused:
+
+| Stored URL | Redirect chain | Refused hop |
+|---|---|---|
+| `http://iana.org/audits` | → `https://www.iana.org/audits` → `http://www.iana.org/about/audits` | second |
+| `http://iana.org/reviews` | → `https://www.iana.org/reviews` → `http://www.iana.org/archive/ntia-contract` | second |
+| `http://iana.org/domains/root/online-system` | → `https://www.iana.org/domains/root/online-system` → `http://www.iana.org/help/rzm-system` | second |
+| `https://www.iana.org/dnssec/icann-dps.txt` | → `http://www.iana.org/dnssec/procedures` | first |
+
+In all four the last URL answers `200` with HTML. For comparison, `http://iana.org/dnssec` in the same crawl redirects
+only upwards (→ `https://www.iana.org/dnssec`) and was crawled normally. The site's moved-page rules write their
+`Location` with `http://`, so the limitation shows up on any site configured that way, not only on this one.
+
+**Effect.** The page is recorded as `Failed`, its links are not extracted, and pages reachable only through it are
+not crawled. The job itself is not affected, unless the start URL is such a page: then the job fails.
+
+**Proposed fix: follow redirects in the fetcher.** Set `AllowAutoRedirect = false` and let `HttpPageFetcher` walk the
+chain itself, so one place owns the redirect policy and the hop limit:
+
+```csharp
+private const int MaxRedirects = 5;
+private static readonly int[] RedirectStatuses = [301, 302, 303, 307, 308];
+
+var current = new Uri(url);
+for (var hop = 0; ; hop++)
+{
+    using var response = await http.GetAsync(current, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+    var status = (int)response.StatusCode;
+
+    if (RedirectStatuses.Contains(status) && response.Headers.Location is { } location)
+    {
+        var next = new Uri(current, location); // Location may be relative
+        if (next.Scheme != Uri.UriSchemeHttp && next.Scheme != Uri.UriSchemeHttps)
+            return FetchResult.Failure($"Redirect to an unsupported scheme ({next.Scheme})", status);
+        if (hop == MaxRedirects)
+            return FetchResult.Failure($"More than {MaxRedirects} redirects", status);
+        current = next;
+        continue;
+    }
+
+    if (!response.IsSuccessStatusCode) return FetchResult.Failure($"HTTP {status}", status);
+    // … unchanged from here, with finalUri = current
+}
+```
+
+What stays as it is:
+
+- *SSRF guard.* It runs in the handler's `ConnectCallback`, which is called for every connection, so each hop is
+  checked exactly as today.
+- *Timeouts and retries.* Each hop is one request through the resilience pipeline, and the fetcher's 60 s limit still
+  covers the whole chain.
+- *Storage.* The page is still stored under the requested URL, and relative links are still resolved against the
+  final URL.
+- *Hop limit.* Still 5, now enforced in the fetcher.
+
+Why the downgrade is acceptable here, although .NET refuses it by default: the crawler sends anonymous `GET`
+requests for public pages, with no credentials or `Authorization` header that could leak, and cookies marked `Secure`
+are not sent over `http`. What is lost is integrity: someone on the network path could alter a page fetched over
+`http`. That is already true for every `http` URL the crawler accepts today, and an altered page can only add links,
+which pass through the same host filter and SSRF guard as any other link.
+
+Alternatives considered:
+
+- *Keep automatic redirects and follow only the refused hop by hand.* Fewer changed lines, but the hop limit would be
+  split between the handler and the fetcher, and a chain could reach 5 hops in each.
+- *Rewrite the `http` target to `https` and try again.* It would work for `iana.org`, but it guesses that the site
+  serves the same page on both schemes.
+- *Leave it and keep it documented.* Reasonable if such redirects are rare in the sites being crawled.
+
+Tests to add with the fix. They become possible because redirects move out of `SocketsHttpHandler`, which the tests
+replace with a stub handler: a chain with an `https` → `http` hop ends as `Crawled`; a relative `Location` is
+resolved; a chain longer than 5 hops and a redirect to a non-HTTP scheme fail with their own messages; a `3xx`
+without `Location` still fails with `HTTP 3xx`.

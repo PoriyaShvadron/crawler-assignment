@@ -58,6 +58,8 @@ Every required item of the brief, plus the optional ones:
 - Offset pagination for history (keyset is the next step; the index supports it).
 - The API applies migrations on startup – convenient for a demo, not for multiple instances.
 - Behind a TLS-intercepting proxy, HTTPS fetches fail inside the container (the failure is recorded on the job).
+- A redirect from `https` to `http` is not followed, so such a page fails with `HTTP 301`; the cause and a proposed
+  fix are in [DESIGN.md](DESIGN.md#redirects-from-https-to-http).
 
 ## Next steps
 

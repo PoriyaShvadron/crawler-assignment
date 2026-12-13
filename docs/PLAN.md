@@ -20,10 +20,6 @@ Home assignment for a Senior Software Engineer role: an asynchronous crawl syste
 The budget is 4 hours, so the plan is: **a short, sequential foundation phase that freezes the contracts**, followed by **4 tracks in separate folders** that can run in parallel (several sessions / two people) without conflicts.
 Priorities follow the rubric: correctness (30%) + architecture (25%) + messaging robustness (15%) + SQL (15%) come before UI polish.
 
-**Environment checked:** .NET SDK 9.0.301 only (no 8), Docker 29, Compose v5, Node 22, git.
-- Projects target `net8.0` (assignment requirement). SDK 9 builds net8; to run tests locally add `<RollForward>Major</RollForward>` in `Directory.Build.props`. Docker uses the 8.0 images.
-- Risk: network filtering may block NuGet / Docker Hub / npm. Checked in the first minutes of phase 0 (`dotnet restore`, `docker pull postgres:16-alpine`, `npm create vite`).
-
 **Location:** `crawler-assignment` (new git repo).
 
 ## Key decisions
@@ -43,7 +39,7 @@ Priorities follow the rubric: correctness (30%) + architecture (25%) + messaging
 
 ```
 crawler-assignment/
-  Crawler.sln  Directory.Build.props  docker-compose.yml  README.md
+  Crawler.sln  docker-compose.yml  README.md
   .github/workflows/ci.yml
   src/
     Crawler.Domain/          # no dependencies: entities, enums, UrlNormalizer, DomainLinkRatio
@@ -125,7 +121,7 @@ edges(job_id, from_page_id FK, target_url text, is_internal bool, to_page_id uui
 ## Schedule and parallel tracks
 
 ### Phase 0 — foundation (0:00–0:30, sequential, one session)
-1. `git init`, solution, 5 projects, `Directory.Build.props`, network check (NuGet / Docker / npm).
+1. `git init`, solution, 5 projects, network check (NuGet / Docker / npm).
 2. `Crawler.Domain`: entities, enums, signatures of `UrlNormalizer.TryNormalize(baseUri, href, out string)` and `DomainLinkRatio.Calculate(links, startHost)`.
 3. `Crawler.Infrastructure`: `CrawlerDbContext` + first migration, `CrawlPageTask`, `RabbitTopology`, `IPageTaskPublisher`, `AddCrawlerInfrastructure()`.
 4. `docker-compose.yml` with postgres + rabbitmq (management) + healthchecks.

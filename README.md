@@ -202,6 +202,8 @@ outbox_messages (id PK identity, job_id, message_id, payload jsonb, created_at)
 
 ## Priorities and trade-offs
 
+The original plan, with the time budget, the parallel tracks and the cut order, is in [docs/PLAN.md](docs/PLAN.md).
+
 **Implemented first, and why**
 
 1. The message contract, the SQL schema and the worker's write transaction. Correctness, idempotency and job

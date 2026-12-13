@@ -24,7 +24,7 @@ public sealed class CrawlPage
 
     public int Depth { get; set; }
 
-    /// <summary>First page that discovered this one. Gives a strict tree over the link graph.</summary>
+    /// <summary>Page that discovered this one on its shortest path from the start page. Gives a strict tree over the link graph.</summary>
     public Guid? ParentPageId { get; set; }
 
     public PageStatus Status { get; set; } = PageStatus.Queued;

@@ -7,7 +7,7 @@ shows progress, the resulting page tree with each page's **Domain Link Ratio**, 
 
 - **Run:** `docker compose up --build`, then open http://localhost:3000.
 - **Built:** every required item, plus the optional cancel and CI. Crawl API and Crawl Worker are separate services,
-  connected through RabbitMQ. They use PostgreSQL, and there are 159 tests (unit tests, and integration tests against
+  connected through RabbitMQ. They use PostgreSQL, and there are 162 tests (unit tests, and integration tests against
   real PostgreSQL and RabbitMQ).
 - **Focus:** correctness under at-least-once delivery. The worker is idempotent through database guards, there are
   delayed retries, a DLQ, and a transactional outbox, and no job can be left stuck in `Running`.
@@ -180,7 +180,8 @@ edges           (from_page_id FK, target_url) PK, job_id, is_internal
 outbox_messages (id PK identity, job_id, message_id, payload jsonb, created_at)
 ```
 
-- `pages.parent_page_id` is the first page that discovered a URL, so the pages form a tree. `edges` holds the full link graph.
+- `pages.parent_page_id` is the page on the shortest path that discovered a URL, so the pages form a tree. `edges`
+  holds the full link graph.
 - Indexes: unique `(job_id, normalized_url)` for de-duplication and the tree query, `(created_at DESC, id DESC)` for
   history, and a partial index on active jobs for the reaper.
 - The ratio and counts are stored on the page row and progress on the job row, so reads never aggregate `edges`.
@@ -224,11 +225,9 @@ The original plan, with the time budget, the parallel tracks and the cut order, 
 
 - **A start URL that redirects to another host** is crawled as one page with ratio 0, because the starting domain is
   the host the user entered. A `www.` difference and `http` → `https` are absorbed.
-- **A page's depth follows the shortest path only while the page is still queued.** Pages are crawled concurrently,
-  so a page can be recorded through a longer path first. If a shorter path is found before the page is crawled, its
-  depth and parent are corrected. If it was already crawled, it keeps the deeper level, and with `maxDepth` ≥ 3 its
-  links may then not be followed. The default `maxDepth` of 2 always crawls the correct set of pages. Details:
-  [DESIGN.md – Open issues](docs/DESIGN.md#open-issues).
+- **When the page limit is reached, which pages make the cut depends on timing**, because pages are crawled
+  concurrently. Depth does not: a page first recorded through a longer path is moved to its shortest depth when the
+  shorter path is found ([DESIGN.md – Page depth](docs/DESIGN.md#page-depth-and-the-shortest-path)).
 - Trailing-slash variants (`/a` vs `/a/`) are different pages. A page reached through a redirect is stored under the
   requested URL.
 - Cancel takes effect between pages: requests already in flight finish, and their results are discarded.
@@ -238,7 +237,6 @@ The original plan, with the time budget, the parallel tracks and the cut order, 
 **Next, with more time**
 
 1. Metrics (queue depth, outbox backlog, pages/s, DLQ size) and distributed tracing through message headers.
-2. Finish the shortest-path depth fix for pages that were already crawled ([open issue](docs/DESIGN.md#open-issues)).
-3. `robots.txt` and a per-host rate limit.
-4. SSE instead of polling, keyset pagination, and a retention job.
-5. A DLQ tool to list and replay dead-lettered tasks from the UI.
+2. `robots.txt` and a per-host rate limit.
+3. SSE instead of polling, keyset pagination, and a retention job.
+4. A DLQ tool to list and replay dead-lettered tasks from the UI.

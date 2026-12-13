@@ -81,17 +81,15 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
 
         await InsertEdgesAsync(connection, tx, result, ct);
 
-        IReadOnlyList<QueuedPage> newPages = [];
-        if (result.Status == PageStatus.Crawled && result.Depth < maxDepth)
+        var newPages = new List<QueuedPage>();
+        if (result.Status == PageStatus.Crawled)
         {
-            await PromoteQueuedPagesAsync(connection, tx, result, ct);
-
             var budget = job.MaxPages - job.PagesTotal;
-            if (budget > 0)
-            {
-                newPages = await InsertChildPagesAsync(connection, tx, result, budget, ct);
-                await EnqueueTasksAsync(connection, tx, result, newPages, ct);
-            }
+            if (result.Depth < maxDepth && budget > 0)
+                newPages.AddRange(await InsertChildPagesAsync(connection, tx, result, budget, ct));
+
+            newPages.AddRange(await ShortenPathsAsync(connection, tx, result, maxDepth, budget - newPages.Count, ct));
+            await EnqueueTasksAsync(connection, tx, result, newPages, ct);
         }
 
         var status = await UpdateJobProgressAsync(connection, tx, job, result, newPages.Count, ct);
@@ -198,30 +196,89 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
         await command.ExecuteNonQueryAsync(ct);
     }
 
+    private sealed record DepthChange(Guid PageId, int Depth);
+
     /// <summary>
     /// Pages run concurrently, so a page may first be recorded through a longer path than its shortest one.
-    /// While such a page is still queued, a shorter path found later lowers its depth and becomes its parent,
-    /// so it is crawled at its true depth and its links are followed. Runs under the job's row lock, like the
-    /// guarded update in <see cref="TryMarkPageDoneAsync"/>, which reads the depth back when the page completes.
-    /// A page already recorded keeps its depth (see the open issue in docs/DESIGN.md).
+    /// When the page just recorded offers a shorter path to pages that already exist, their depth is lowered and
+    /// it becomes their parent. The change then spreads along the stored edges of every lowered page:
+    /// <list type="bullet">
+    /// <item>a page still queued is simply crawled later at its new depth (its completion reads the depth back);</item>
+    /// <item>a page already crawled passes the shorter depth on to the pages it links to, and links it could not
+    /// follow before, because it was at <paramref name="maxDepth"/>, are queued now, within the page budget.</item>
+    /// </list>
+    /// Depths only decrease and are bounded by <paramref name="maxDepth"/>, so the loop ends. Everything runs in the
+    /// recording transaction under the job's row lock, so the counters stay exact and a redelivery repeats nothing.
     /// </summary>
-    private static async Task PromoteQueuedPagesAsync(NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, CancellationToken ct)
+    /// <returns>Pages queued for the first time, which still need a task.</returns>
+    private static async Task<IReadOnlyList<QueuedPage>> ShortenPathsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, int maxDepth, int budget, CancellationToken ct)
     {
-        var candidates = result.Links.Where(l => l.IsInternal).Select(l => l.Url).ToArray();
-        if (candidates.Length == 0) return;
+        var reopened = new List<QueuedPage>();
+        var lowered = new Queue<DepthChange>(await LowerLinkedPagesAsync(connection, tx, result.JobId, result.PageId, result.Depth, ct));
 
+        while (lowered.TryDequeue(out var page))
+        {
+            foreach (var child in await LowerLinkedPagesAsync(connection, tx, result.JobId, page.PageId, page.Depth, ct))
+                lowered.Enqueue(child);
+
+            var remaining = budget - reopened.Count;
+            if (page.Depth < maxDepth && remaining > 0)
+                reopened.AddRange(await InsertUnfollowedLinksAsync(connection, tx, result.JobId, page, remaining, ct));
+        }
+        return reopened;
+    }
+
+    /// <summary>Lowers every page that <paramref name="pageId"/> links to and that is stored deeper than one level below it.</summary>
+    private static async Task<IReadOnlyList<DepthChange>> LowerLinkedPagesAsync(
+        NpgsqlConnection connection, NpgsqlTransaction tx, Guid jobId, Guid pageId, int depth, CancellationToken ct)
+    {
         const string sql = """
-            UPDATE pages
+            UPDATE pages c
             SET depth = @depth, parent_page_id = @page
-            WHERE job_id = @job AND normalized_url = ANY(@urls) AND status = 'Queued' AND depth > @depth
+            FROM edges e
+            WHERE e.from_page_id = @page AND e.is_internal
+              AND c.job_id = @job AND c.normalized_url = e.target_url AND c.depth > @depth
+            RETURNING c.id, c.depth
             """;
 
         await using var command = new NpgsqlCommand(sql, connection, tx);
-        command.Parameters.AddWithValue("job", result.JobId);
-        command.Parameters.AddWithValue("page", result.PageId);
-        command.Parameters.AddWithValue("depth", result.Depth + 1);
-        command.Parameters.AddWithValue("urls", candidates);
-        await command.ExecuteNonQueryAsync(ct);
+        command.Parameters.AddWithValue("job", jobId);
+        command.Parameters.AddWithValue("page", pageId);
+        command.Parameters.AddWithValue("depth", depth + 1);
+
+        var changes = new List<DepthChange>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) changes.Add(new DepthChange(reader.GetGuid(0), reader.GetInt32(1)));
+        return changes;
+    }
+
+    /// <summary>
+    /// Queues the internal links of an already crawled page that have no page row yet, taken from its stored edges.
+    /// Same guards as <see cref="InsertChildPagesAsync"/>; edges keep no document order, so the order is by URL.
+    /// </summary>
+    private static async Task<IReadOnlyList<QueuedPage>> InsertUnfollowedLinksAsync(
+        NpgsqlConnection connection, NpgsqlTransaction tx, Guid jobId, DepthChange page, int budget, CancellationToken ct)
+    {
+        const string sql = """
+            INSERT INTO pages (id, job_id, url, normalized_url, depth, parent_page_id, status,
+                               total_links, internal_links, domain_link_ratio)
+            SELECT gen_random_uuid(), @job, e.target_url, e.target_url, @depth, @page, 'Queued', 0, 0, 0
+            FROM edges e
+            WHERE e.from_page_id = @page AND e.is_internal
+              AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.job_id = @job AND p.normalized_url = e.target_url)
+            ORDER BY e.target_url
+            LIMIT @budget
+            ON CONFLICT (job_id, normalized_url) DO NOTHING
+            RETURNING id, url, depth
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        command.Parameters.AddWithValue("job", jobId);
+        command.Parameters.AddWithValue("page", page.PageId);
+        command.Parameters.AddWithValue("depth", page.Depth + 1);
+        command.Parameters.AddWithValue("budget", budget);
+        return await ReadQueuedPagesAsync(command, ct);
     }
 
     /// <summary>

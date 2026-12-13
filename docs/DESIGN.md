@@ -176,7 +176,7 @@ edges           (from_page_id FK, target_url) PK, job_id, is_internal
 outbox_messages (id PK identity, job_id, message_id, payload jsonb, created_at)
 ```
 
-- `pages.parent_page_id` is the *first* page that discovered a URL, so pages form a strict tree for the UI.
+- `pages.parent_page_id` is the page that discovered a URL on its shortest path, so pages form a strict tree for the UI.
   `edges` holds the complete link graph (every outgoing link, internal or external), which is not a tree.
 - **Indexes and the queries they serve**
   - `ux_pages_job_id_normalized_url` (unique) – de-duplication, and "all pages of a job" for the tree (prefix `job_id`).
@@ -220,6 +220,8 @@ outbox_messages (id PK identity, job_id, message_id, payload jsonb, created_at)
   (`tests/Crawler.Tests/Fixtures/site`) and RabbitMQ by an in-memory publisher, so the test controls delivery.
   - `CrawlPipelineTests`: tree and ratios, depth limit, page limit, 404 and non-HTML pages, duplicate and concurrent
     deliveries, cancel (waiting pages become `Canceled`), failed start URL, poison task, history far past the end.
+  - `ShortestPathDepthTests`: a page reached through a longer path first ends at its shortest depth, whether it was
+    still queued or already crawled ([details](#page-depth-and-the-shortest-path)).
   - `RabbitMessagingTests`: the real consumer and publisher against a real RabbitMQ (Testcontainers). An ordinary
     task never expires; a retry waits in the delay queue for its own expiration and returns to the task queue;
     changing the delay does not conflict with the existing queues; a poison message is dead-lettered without
@@ -236,31 +238,39 @@ queue deleted while the worker runs (not ready, then the queue is redeclared and
 canceled mid-crawl (no page left `Queued`).
 
 
-## Open issues
-
-### Page depth follows the shortest path only while the page is still queued
-
-**Status:** partly fixed. The remaining case does not affect the default `maxDepth` of 2.
+## Page depth and the shortest path
 
 **Problem.** A child page is inserted with `depth = parent.depth + 1` by whichever parent records it first
 (`InsertChildPagesAsync`). Pages are processed concurrently, so "first" depends on timing rather than on the shortest
 path. Example with `maxDepth = 3`: Home → A → X and Home → B → C → X, where A is slow. C finishes before A and stores
-X at depth 3 instead of 2. X is then at `maxDepth`, so its links would not be followed, and a page Y linked from X
-(true depth 3) would never be crawled. X would also appear under C instead of A in the tree.
+X at depth 3 instead of 2. Left alone, X would sit at `maxDepth`, its links would not be followed, and a page Y linked
+from X (true depth 3) would never be crawled. X would also appear under C instead of A in the tree.
 
-**Fixed: rediscovered while still queued.** When a page is recorded, `PromoteQueuedPagesAsync` lowers the depth of any
-linked page that is still `Queued` at a greater depth, and makes the recording page its parent. The queued message
-still carries the old depth, so `CompletePageAsync` ignores the depth in the message and reads the stored one back
-from the guarded `UPDATE … RETURNING depth`. Both statements run under the job's row lock, so a promotion and the
-page's own completion cannot interleave. Covered by `ShortestPathDepthTests`, which delivers the deep parent first and
-checks the depth, the parent and that Y is crawled.
+**Solution.** When a page is recorded, `ShortenPathsAsync` (in `CrawlStore`) checks the pages it links to. Any page
+stored deeper than one level below it is lowered, and the recording page becomes its parent. The change then spreads
+along the stored `edges` of each lowered page, until no depth changes:
 
-**Still open: rediscovered after it was already crawled too deep.** If X was crawled at depth 3 before A finished, it
-keeps depth 3 and its links are not followed. Fixing this means following the page's links again, which means
-reopening its children and adjusting `pages_total` / completion detection, which currently relies on each page being
-processed exactly once (about 1.5 h, higher risk). The alternative, level-by-level crawling with a barrier per depth,
-removes the issue entirely but changes the processing model.
+- *The lowered page is still queued.* Nothing else is needed. Its message still carries the old depth, so
+  `CompletePageAsync` ignores the depth in the message and reads the stored one back from the guarded
+  `UPDATE … RETURNING depth`.
+- *The lowered page was already crawled.* Its stored links are examined again: linked pages that are now too deep are
+  lowered in turn, and links that were not followed because the page was at `maxDepth` are queued now
+  (`InsertUnfollowedLinksAsync`), within the page budget. The page itself is not fetched again, because its links
+  are already in `edges`.
 
-**Why the default is unaffected.** Depth-1 pages are inserted by the start page before any other page has been
-crawled, so they always get depth 1. With `maxDepth = 2`, the set of crawled pages is therefore always correct.
-Only the parent a depth-2 page is shown under can differ between runs.
+**Why this is safe.** Everything happens in the transaction that records the page, under the job's row lock:
+
+- Newly queued pages are added to `pages_total` and to the outbox in that transaction, so completion detection still
+  holds: the job cannot complete while they are outstanding, and each page is still processed exactly once.
+- A redelivery of the recording page changes nothing, because its guarded update matches no row.
+- A lowering and the lowered page's own completion cannot interleave, because both take the job lock.
+- Depths only decrease and never go below 1, so the loop ends. With at most 200 pages per job it is a handful of
+  indexed statements.
+
+**What it does not change.** When the page limit is reached, which pages were queued before the limit still depends
+on timing. Links queued late by `InsertUnfollowedLinksAsync` are taken in URL order, because `edges` keeps no
+document order.
+
+Covered by `ShortestPathDepthTests`, which control the delivery order: a queued page is lowered, a crawled page is
+lowered and its unfollowed link is queued, the change spreads through two crawled levels, the page budget and a
+duplicate delivery are respected, and a longer path changes nothing.

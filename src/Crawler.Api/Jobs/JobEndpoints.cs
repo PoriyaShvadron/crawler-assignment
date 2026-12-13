@@ -20,16 +20,8 @@ public static class JobEndpoints
             if (!JobService.TryValidate(request, policy.Value.AllowPrivateNetworks, out var url, out var maxDepth, out var errors))
                 return Results.ValidationProblem(errors);
 
-            try
-            {
-                var jobId = await service.CreateAsync(url, request.Url!.Trim(), maxDepth, ct);
-                return Results.Accepted($"/api/jobs/{jobId}", new CreateJobResponse(jobId));
-            }
-            catch (EnqueueFailedException ex)
-            {
-                return Results.Problem(title: "Crawl could not be started", detail: ex.Message,
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
+            var jobId = await service.CreateAsync(url, request.Url!.Trim(), maxDepth, ct);
+            return Results.Accepted($"/api/jobs/{jobId}", new CreateJobResponse(jobId));
         });
 
         jobs.MapGet("/", async (JobService service, CancellationToken ct, int page = 1, int pageSize = 20) =>

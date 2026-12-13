@@ -1,5 +1,6 @@
 using Crawler.Domain.Jobs;
 using Crawler.Infrastructure.Messaging;
+using Crawler.Infrastructure.Outbox;
 using Crawler.Infrastructure.Persistence;
 
 namespace Crawler.Worker.Crawling;
@@ -8,14 +9,14 @@ namespace Crawler.Worker.Crawling;
 public sealed class PoisonMessageException(string message) : Exception(message);
 
 /// <summary>
-/// Processes one <see cref="CrawlPageTask"/>. Safe under at-least-once delivery:
-/// every write is guarded in <see cref="CrawlStore"/>, and a redelivered task for an already
-/// recorded page only re-publishes child tasks that may have been lost.
+/// Processes one <see cref="CrawlPageTask"/>. Safe under at-least-once delivery: every write is guarded in
+/// <see cref="CrawlStore"/>, and child tasks are written to the outbox in the same transaction as the page result,
+/// so a redelivered task for an already recorded page has nothing left to do.
 /// </summary>
 public sealed class PageTaskHandler(
     CrawlStore store,
     IPageFetcher fetcher,
-    IPageTaskPublisher publisher,
+    OutboxSignal outbox,
     ILogger<PageTaskHandler> logger)
 {
     public async Task HandleAsync(CrawlPageTask task, CancellationToken ct)
@@ -31,7 +32,7 @@ public sealed class PageTaskHandler(
 
         if (context.PageStatus != PageStatus.Queued)
         {
-            await RepublishLostChildrenAsync(task, ct);
+            logger.LogInformation("Duplicate delivery: page already recorded as {PageStatus}", context.PageStatus);
             return;
         }
 
@@ -43,8 +44,7 @@ public sealed class PageTaskHandler(
             return;
         }
 
-        // After commit. If we crash here the message is redelivered and RepublishLostChildrenAsync recovers.
-        await publisher.PublishAsync(ToTasks(task, completion.NewPages), ct);
+        if (completion.NewPages.Count > 0) outbox.Notify(); // publish the children now rather than at the next poll
 
         logger.LogInformation(
             "Page {PageStatus}: {Url} links={TotalLinks} internal={InternalLinks} newPages={NewPages} job={JobStatus}",
@@ -56,20 +56,13 @@ public sealed class PageTaskHandler(
         var fetch = await fetcher.FetchAsync(task.Url, ct);
         return fetch.Outcome switch
         {
-            FetchOutcome.Html => new PageResult(task.JobId, task.PageId, task.Depth, PageStatus.Crawled, fetch.HttpStatus, null,
+            FetchOutcome.Html => Result(task, PageStatus.Crawled, fetch.HttpStatus, null,
                 HtmlLinkExtractor.Extract(fetch.Html!, fetch.FinalUri!, startHost)),
-            FetchOutcome.NotHtml => new PageResult(task.JobId, task.PageId, task.Depth, PageStatus.Skipped, fetch.HttpStatus, fetch.Error, []),
-            _ => new PageResult(task.JobId, task.PageId, task.Depth, PageStatus.Failed, fetch.HttpStatus, fetch.Error, [])
+            FetchOutcome.NotHtml => Result(task, PageStatus.Skipped, fetch.HttpStatus, fetch.Error, []),
+            _ => Result(task, PageStatus.Failed, fetch.HttpStatus, fetch.Error, [])
         };
     }
 
-    private async Task RepublishLostChildrenAsync(CrawlPageTask task, CancellationToken ct)
-    {
-        var children = await store.GetQueuedChildrenAsync(task.PageId, ct);
-        logger.LogInformation("Duplicate delivery: page already recorded, re-publishing {Count} queued children", children.Count);
-        await publisher.PublishAsync(ToTasks(task, children), ct);
-    }
-
-    private static CrawlPageTask[] ToTasks(CrawlPageTask parent, IReadOnlyList<QueuedPage> pages) =>
-        pages.Select(p => CrawlPageTask.Create(parent.JobId, p.PageId, p.Url, p.Depth, parent.CorrelationId)).ToArray();
+    private static PageResult Result(CrawlPageTask task, PageStatus status, int? httpStatus, string? error, IReadOnlyList<OutgoingLink> links) =>
+        new(task.JobId, task.PageId, task.CorrelationId, task.Depth, status, httpStatus, error, links);
 }

@@ -13,7 +13,10 @@ builder.Logging.ClearProviders().AddJsonConsole(o =>
     o.UseUtcTimestamp = true;
 });
 
-builder.Services.AddCrawlerInfrastructure(builder.Configuration);
+builder.Services.AddCrawlerPersistence(builder.Configuration);
+builder.Services.AddCrawlerMessaging(builder.Configuration);
+builder.Services.Configure<OutboxOptions>(builder.Configuration.GetSection(OutboxOptions.SectionName));
+builder.Services.AddHostedService<OutboxRelayService>();
 
 var crawl = builder.Configuration.GetSection(CrawlOptions.SectionName).Get<CrawlOptions>() ?? new CrawlOptions();
 builder.Services.Configure<CrawlOptions>(builder.Configuration.GetSection(CrawlOptions.SectionName));

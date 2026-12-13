@@ -16,7 +16,8 @@ namespace Crawler.Tests.Integration;
 ///                                   -> products (1) -> products/widget (2, no links)
 ///                                                   -> file.pdf (2, not HTML)
 /// </summary>
-public class CrawlPipelineTests(PostgresFixture postgres) : IClassFixture<PostgresFixture>
+[Collection(PostgresCollection.Name)]
+public class CrawlPipelineTests(PostgresFixture postgres)
 {
     private const string Site = "http://fixture.test/";
 
@@ -52,7 +53,7 @@ public class CrawlPipelineTests(PostgresFixture postgres) : IClassFixture<Postgr
         Assert.Equal(10, await db.Edges.CountAsync(e => e.JobId == jobId));
         Assert.Equal(harness.Site.Requests.Count, harness.Site.Requests.Distinct().Count()); // each URL fetched once
 
-        var tree = await new JobService(db, harness.Publisher, NullLogger<JobService>.Instance).GetTreeAsync(jobId, default);
+        var tree = await harness.CreateJobService(db).GetTreeAsync(jobId, default);
         Assert.Equal(Site + "index.html", tree!.Root!.Url);
         Assert.Equal([Site + "about.html", Site + "products.html"], tree.Root.Children.Select(c => c.Url));
         Assert.Equal([Site + "missing.html", Site + "team.html"], tree.Root.Children[0].Children.Select(c => c.Url));
@@ -85,7 +86,7 @@ public class CrawlPipelineTests(PostgresFixture postgres) : IClassFixture<Postgr
     {
         var harness = new CrawlHarness(postgres);
         var jobId = await harness.CreateJobAsync();
-        var rootTask = harness.Publisher.Pending.Dequeue();
+        var rootTask = await harness.NextTaskAsync();
 
         await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => harness.CreateHandler().HandleAsync(rootTask, default)));
 
@@ -95,6 +96,7 @@ public class CrawlPipelineTests(PostgresFixture postgres) : IClassFixture<Postgr
         Assert.Equal(3, job.PagesTotal); // root + about + products
         Assert.Equal(3, await db.Pages.CountAsync(p => p.JobId == jobId));
         Assert.Equal(3, await db.Edges.CountAsync(e => e.JobId == jobId));
+        Assert.Equal(2, await harness.OutboxCountAsync(jobId)); // exactly one task per child, despite 8 deliveries
     }
 
     [Fact]
@@ -132,10 +134,10 @@ public class CrawlPipelineTests(PostgresFixture postgres) : IClassFixture<Postgr
     {
         var harness = new CrawlHarness(postgres);
         var jobId = await harness.CreateJobAsync();
-        await harness.CreateHandler().HandleAsync(harness.Publisher.Pending.Dequeue(), default); // root only
+        await harness.CreateHandler().HandleAsync(await harness.NextTaskAsync(), default); // root only
 
         await using var db = postgres.CreateDbContext();
-        var jobs = new JobService(db, harness.Publisher, NullLogger<JobService>.Instance);
+        var jobs = harness.CreateJobService(db);
         Assert.Equal(CancelResult.Canceled, await jobs.CancelAsync(jobId, default));
         Assert.Equal(CancelResult.AlreadyFinished, await jobs.CancelAsync(jobId, default));
 
@@ -151,12 +153,11 @@ public class CrawlPipelineTests(PostgresFixture postgres) : IClassFixture<Postgr
     public async Task Unreachable_start_url_fails_the_job_with_a_reason()
     {
         var harness = new CrawlHarness(postgres);
-        await using var db = postgres.CreateDbContext();
-        var jobs = new JobService(db, harness.Publisher, NullLogger<JobService>.Instance);
-        var jobId = await jobs.CreateAsync(Site + "nope.html", Site + "nope.html", 2, default);
+        var jobId = await harness.CreateJobAsync(url: Site + "nope.html");
 
         await harness.DrainAsync();
 
+        await using var db = postgres.CreateDbContext();
         var job = await db.Jobs.AsNoTracking().SingleAsync(j => j.Id == jobId);
         Assert.Equal(JobStatus.Failed, job.Status);
         Assert.Contains("HTTP 404", job.FailureReason);

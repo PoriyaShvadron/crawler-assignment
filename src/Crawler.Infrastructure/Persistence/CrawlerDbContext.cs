@@ -1,4 +1,5 @@
 using Crawler.Domain.Jobs;
+using Crawler.Infrastructure.Outbox;
 using Microsoft.EntityFrameworkCore;
 
 namespace Crawler.Infrastructure.Persistence;
@@ -8,6 +9,7 @@ public sealed class CrawlerDbContext(DbContextOptions<CrawlerDbContext> options)
     public DbSet<CrawlJob> Jobs => Set<CrawlJob>();
     public DbSet<CrawlPage> Pages => Set<CrawlPage>();
     public DbSet<CrawlEdge> Edges => Set<CrawlEdge>();
+    public DbSet<OutboxMessage> Outbox => Set<OutboxMessage>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -59,9 +61,6 @@ public sealed class CrawlerDbContext(DbContextOptions<CrawlerDbContext> options)
             page.HasIndex(p => new { p.JobId, p.NormalizedUrl })
                 .IsUnique()
                 .HasDatabaseName("ux_pages_job_id_normalized_url");
-
-            // Redelivery recovery: "children of this page that are still Queued".
-            page.HasIndex(p => p.ParentPageId).HasDatabaseName("ix_pages_parent_page_id");
         });
 
         modelBuilder.Entity<CrawlEdge>(edge =>
@@ -76,6 +75,19 @@ public sealed class CrawlerDbContext(DbContextOptions<CrawlerDbContext> options)
 
             edge.HasOne<CrawlPage>().WithMany().HasForeignKey(e => e.FromPageId).OnDelete(DeleteBehavior.Cascade);
             edge.HasIndex(e => e.JobId).HasDatabaseName("ix_edges_job_id");
+        });
+
+        modelBuilder.Entity<OutboxMessage>(outbox =>
+        {
+            // Rows live only until the relay published them, so the table stays tiny; the relay reads it
+            // in primary-key order, which the primary key index serves directly.
+            outbox.ToTable("outbox_messages");
+            outbox.HasKey(m => m.Id);
+            outbox.Property(m => m.Id).HasColumnName("id").UseIdentityAlwaysColumn();
+            outbox.Property(m => m.JobId).HasColumnName("job_id");
+            outbox.Property(m => m.MessageId).HasColumnName("message_id");
+            outbox.Property(m => m.Payload).HasColumnName("payload").HasColumnType("jsonb").IsRequired();
+            outbox.Property(m => m.CreatedAt).HasColumnName("created_at");
         });
     }
 }

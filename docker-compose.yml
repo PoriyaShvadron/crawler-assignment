@@ -26,19 +26,20 @@ services:
     build: { context: ., dockerfile: src/Crawler.Api/Dockerfile }
     environment: &app-env
       ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=crawler;Username=crawler;Password=crawler
-      RabbitMq__Host: rabbitmq
       Crawl__AllowPrivateNetworks: "false" # SSRF guard; "true" lets you crawl localhost / LAN sites
     ports: ["8080:8080"]
-    depends_on: &app-deps
-      postgres: { condition: service_healthy }
-      rabbitmq: { condition: service_healthy }
+    depends_on:
+      postgres: { condition: service_healthy } # the API needs no broker: it writes tasks to the outbox table
 
   worker:
     build: { context: ., dockerfile: src/Crawler.Worker/Dockerfile }
-    environment: *app-env
+    environment:
+      <<: *app-env
+      RabbitMq__Host: rabbitmq
     ports: ["8081:8080"] # health endpoints only
     depends_on:
-      <<: *app-deps
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
       api: { condition: service_started } # the API applies the DB migrations
     # scale out with: docker compose up --scale worker=3 (remove the ports mapping first)
 

@@ -1,4 +1,6 @@
 using Crawler.Domain.Jobs;
+using Crawler.Infrastructure.Messaging;
+using Crawler.Infrastructure.Outbox;
 using Npgsql;
 
 namespace Crawler.Infrastructure.Persistence;
@@ -12,6 +14,7 @@ public sealed record OutgoingLink(string Url, bool IsInternal);
 public sealed record PageResult(
     Guid JobId,
     Guid PageId,
+    Guid CorrelationId,
     int Depth,
     PageStatus Status,
     int? HttpStatus,
@@ -59,20 +62,10 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
             Enum.Parse<PageStatus>(reader.GetString(3)));
     }
 
-    /// <summary>Children whose task may have been lost (crash between commit and publish of the parent).</summary>
-    public async Task<IReadOnlyList<QueuedPage>> GetQueuedChildrenAsync(Guid parentPageId, CancellationToken ct)
-    {
-        const string sql = "SELECT id, url, depth FROM pages WHERE parent_page_id = @parent AND status = 'Queued'";
-
-        await using var command = dataSource.CreateCommand(sql);
-        command.Parameters.AddWithValue("parent", parentPageId);
-        return await ReadQueuedPagesAsync(command, ct);
-    }
-
     /// <summary>
     /// Records the outcome of one page in a single transaction, serialized per job by a row lock:
-    /// page result, edges, newly discovered child pages (bounded by the job's page budget),
-    /// progress counters and, when nothing is left, job completion.
+    /// page result, edges, newly discovered child pages (bounded by the job's page budget) together with
+    /// their tasks in the outbox, progress counters and, when nothing is left, job completion.
     /// </summary>
     public async Task<PageCompletion> CompletePageAsync(PageResult result, int maxDepth, CancellationToken ct)
     {
@@ -91,6 +84,7 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
         if (result.Status == PageStatus.Crawled && result.Depth < maxDepth && budget > 0)
         {
             newPages = await InsertChildPagesAsync(connection, tx, result, budget, ct);
+            await EnqueueTasksAsync(connection, tx, result, newPages, ct);
         }
 
         var status = await UpdateJobProgressAsync(connection, tx, job, result, newPages.Count, ct);
@@ -183,6 +177,30 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
         command.Parameters.AddWithValue("urls", candidates);
         command.Parameters.AddWithValue("budget", budget);
         return await ReadQueuedPagesAsync(command, ct);
+    }
+
+    /// <summary>
+    /// One outbox row per page actually inserted above, in the same transaction: the tasks exist if and only if
+    /// the pages do, so a crash can neither lose a child task nor publish one for a page that was rolled back.
+    /// </summary>
+    private static async Task EnqueueTasksAsync(
+        NpgsqlConnection connection, NpgsqlTransaction tx, PageResult parent, IReadOnlyList<QueuedPage> pages, CancellationToken ct)
+    {
+        if (pages.Count == 0) return;
+
+        const string sql = """
+            INSERT INTO outbox_messages (job_id, message_id, payload, created_at)
+            SELECT @job, m.id, m.payload::jsonb, now()
+            FROM unnest(@ids, @payloads) AS m(id, payload)
+            """;
+
+        var tasks = pages.Select(p => CrawlPageTask.Create(parent.JobId, p.PageId, p.Url, p.Depth, parent.CorrelationId)).ToArray();
+
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        command.Parameters.AddWithValue("job", parent.JobId);
+        command.Parameters.AddWithValue("ids", tasks.Select(t => t.PageId).ToArray());
+        command.Parameters.AddWithValue("payloads", tasks.Select(OutboxMessage.Serialize).ToArray());
+        await command.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task<JobStatus> UpdateJobProgressAsync(

@@ -1,6 +1,7 @@
 using Crawler.Domain.Jobs;
 using Crawler.Domain.Urls;
 using Crawler.Infrastructure.Messaging;
+using Crawler.Infrastructure.Outbox;
 using Crawler.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 
@@ -8,16 +9,15 @@ namespace Crawler.Api.Jobs;
 
 public enum CancelResult { Canceled, NotFound, AlreadyFinished }
 
-public sealed class EnqueueFailedException(Exception inner) : Exception("The crawl task could not be enqueued.", inner);
-
 /// <summary>Use cases of the API: create/cancel a job and the read models for the UI.</summary>
-public sealed class JobService(CrawlerDbContext db, IPageTaskPublisher publisher, ILogger<JobService> logger)
+public sealed class JobService(CrawlerDbContext db, ILogger<JobService> logger)
 {
     public const int MaxPageSize = 100;
 
     /// <summary>
-    /// Persists the job together with its root page (one transaction), then publishes the root task.
-    /// There is no outbox: if the publish fails the job is marked Failed so it never hangs in Pending.
+    /// Persists the job, its root page and the root task (as an outbox row) in one transaction. The worker's relay
+    /// publishes the task, so creating a job needs only the database: no dual write, and the broker being down
+    /// delays the crawl instead of failing it.
     /// </summary>
     public async Task<Guid> CreateAsync(string normalizedUrl, string inputUrl, int maxDepth, CancellationToken ct)
     {
@@ -34,29 +34,13 @@ public sealed class JobService(CrawlerDbContext db, IPageTaskPublisher publisher
 
         db.Jobs.Add(job);
         db.Pages.Add(root);
-        await db.SaveChangesAsync(ct);
-
-        try
-        {
-            // The jobId doubles as the correlation id of every message and log line of this crawl.
-            await publisher.PublishAsync([CrawlPageTask.Create(job.Id, root.Id, root.Url, 0, correlationId: job.Id)], ct);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Could not enqueue root task for job {JobId}", job.Id);
-            await MarkEnqueueFailedAsync(job.Id);
-            throw new EnqueueFailedException(ex);
-        }
+        // The jobId doubles as the correlation id of every message and log line of this crawl.
+        db.Outbox.Add(OutboxMessage.For(CrawlPageTask.Create(job.Id, root.Id, root.Url, 0, correlationId: job.Id)));
+        await db.SaveChangesAsync(ct); // one transaction
 
         logger.LogInformation("Job {JobId} created for {Url} (maxDepth {MaxDepth})", job.Id, normalizedUrl, maxDepth);
         return job.Id;
     }
-
-    private Task MarkEnqueueFailedAsync(Guid jobId) =>
-        db.Jobs.Where(j => j.Id == jobId).ExecuteUpdateAsync(s => s
-            .SetProperty(j => j.Status, JobStatus.Failed)
-            .SetProperty(j => j.FailureReason, "Could not enqueue the crawl task (message broker unavailable).")
-            .SetProperty(j => j.CompletedAt, DateTimeOffset.UtcNow));
 
     public async Task<JobSummary?> GetAsync(Guid jobId, CancellationToken ct)
     {

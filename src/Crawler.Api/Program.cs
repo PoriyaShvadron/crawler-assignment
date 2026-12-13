@@ -13,7 +13,7 @@ builder.Logging.ClearProviders().AddJsonConsole(o =>
     o.UseUtcTimestamp = true;
 });
 
-builder.Services.AddCrawlerInfrastructure(builder.Configuration);
+builder.Services.AddCrawlerPersistence(builder.Configuration); // no broker: tasks go through the outbox
 builder.Services.AddScoped<JobService>();
 builder.Services.Configure<CrawlPolicyOptions>(builder.Configuration.GetSection(CrawlPolicyOptions.SectionName));
 builder.Services.AddProblemDetails();

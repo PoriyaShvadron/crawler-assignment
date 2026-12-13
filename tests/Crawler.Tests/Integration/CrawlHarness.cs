@@ -1,6 +1,7 @@
 using System.Net;
 using Crawler.Api.Jobs;
 using Crawler.Infrastructure.Messaging;
+using Crawler.Infrastructure.Outbox;
 using Crawler.Infrastructure.Persistence;
 using Crawler.Worker.Crawling;
 using Microsoft.EntityFrameworkCore;
@@ -36,18 +37,29 @@ public sealed class PostgresFixture : IAsyncLifetime
     }
 }
 
-/// <summary>Stands in for RabbitMQ: collects published tasks so the test decides when (and how often) to deliver them.</summary>
-public sealed class InMemoryPublisher : IPageTaskPublisher
+/// <summary>
+/// Stands in for RabbitMQ: collects published tasks so the test decides when (and how often) to deliver them.
+/// Tests share one database and its outbox, so only tasks of jobs this harness created are kept.
+/// </summary>
+public sealed class InMemoryPublisher(ISet<Guid> ownJobs) : IPageTaskPublisher
 {
     public Queue<CrawlPageTask> Pending { get; } = new();
     public List<CrawlPageTask> Published { get; } = [];
 
+    /// <summary>Simulates the broker refusing publishes (no confirm).</summary>
+    public bool BrokerDown { get; set; }
+
     public Task PublishAsync(IReadOnlyCollection<CrawlPageTask> tasks, CancellationToken ct)
     {
-        foreach (var task in tasks)
+        if (BrokerDown) throw new InvalidOperationException("Broker unavailable (simulated).");
+
+        lock (Published) // concurrent relays in OutboxTests
         {
-            Pending.Enqueue(task);
-            Published.Add(task);
+            foreach (var task in tasks.Where(t => ownJobs.Contains(t.JobId)))
+            {
+                Pending.Enqueue(task);
+                Published.Add(task);
+            }
         }
         return Task.CompletedTask;
     }
@@ -76,17 +88,35 @@ public sealed class FixtureSiteHandler : HttpMessageHandler
     }
 }
 
-/// <summary>Wires the real API use case, worker handler, fetcher and SQL store around the fakes above.</summary>
-public sealed class CrawlHarness(PostgresFixture postgres)
+/// <summary>
+/// Wires the real API use case, worker handler, fetcher, SQL store and outbox relay around the fakes above.
+/// Tasks travel exactly as in production: written to the outbox in the state-changing transaction, then moved to
+/// the (in-memory) broker by <see cref="RelayAsync"/>.
+/// </summary>
+public sealed class CrawlHarness
 {
-    public InMemoryPublisher Publisher { get; } = new();
-    public FixtureSiteHandler Site { get; } = new();
+    private readonly PostgresFixture _postgres;
+    private readonly HashSet<Guid> _jobs = [];
 
-    public async Task<Guid> CreateJobAsync(int maxDepth = 2, int? maxPages = null)
+    public CrawlHarness(PostgresFixture postgres)
     {
-        await using var db = postgres.CreateDbContext();
-        var jobs = new JobService(db, Publisher, NullLogger<JobService>.Instance);
-        var jobId = await jobs.CreateAsync(FixtureSiteHandler.Root, FixtureSiteHandler.Root, maxDepth, CancellationToken.None);
+        _postgres = postgres;
+        Publisher = new InMemoryPublisher(_jobs);
+        Relay = new OutboxRelay(postgres.DataSource, Publisher, NullLogger<OutboxRelay>.Instance);
+    }
+
+    public InMemoryPublisher Publisher { get; }
+    public OutboxRelay Relay { get; }
+    public FixtureSiteHandler Site { get; } = new();
+    public CrawlStore Store => new(_postgres.DataSource);
+
+    public JobService CreateJobService(CrawlerDbContext db) => new(db, NullLogger<JobService>.Instance);
+
+    public async Task<Guid> CreateJobAsync(int maxDepth = 2, int? maxPages = null, string url = FixtureSiteHandler.Root)
+    {
+        await using var db = _postgres.CreateDbContext();
+        var jobId = await CreateJobService(db).CreateAsync(url, url, maxDepth, CancellationToken.None);
+        _jobs.Add(jobId);
 
         if (maxPages is { } limit)
             await db.Jobs.Where(j => j.Id == jobId).ExecuteUpdateAsync(s => s.SetProperty(j => j.MaxPages, limit));
@@ -94,18 +124,39 @@ public sealed class CrawlHarness(PostgresFixture postgres)
     }
 
     public PageTaskHandler CreateHandler() => new(
-        new CrawlStore(postgres.DataSource),
+        Store,
         new HttpPageFetcher(new HttpClient(Site, disposeHandler: false), Options.Create(new CrawlOptions())),
-        Publisher,
+        new OutboxSignal(),
         NullLogger<PageTaskHandler>.Instance);
 
-    /// <summary>Delivers every pending task <paramref name="deliveries"/> times until the queue is empty.</summary>
+    /// <summary>Publishes everything in the outbox to <see cref="Publisher"/>.</summary>
+    public async Task RelayAsync()
+    {
+        while (await Relay.PublishBatchAsync(CancellationToken.None) > 0) { }
+    }
+
+    /// <summary>Relays and delivers every task <paramref name="deliveries"/> times until nothing is left.</summary>
     public async Task DrainAsync(int deliveries = 1)
     {
         var handler = CreateHandler();
+        await RelayAsync();
         while (Publisher.Pending.TryDequeue(out var task))
         {
             for (var i = 0; i < deliveries; i++) await handler.HandleAsync(task, CancellationToken.None);
+            await RelayAsync();
         }
+    }
+
+    /// <summary>Takes the next task off the in-memory queue, relaying the outbox first if needed.</summary>
+    public async Task<CrawlPageTask> NextTaskAsync()
+    {
+        if (Publisher.Pending.Count == 0) await RelayAsync();
+        return Publisher.Pending.Dequeue();
+    }
+
+    public async Task<int> OutboxCountAsync(Guid jobId)
+    {
+        await using var db = _postgres.CreateDbContext();
+        return await db.Outbox.CountAsync(m => m.JobId == jobId);
     }
 }

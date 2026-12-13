@@ -1,4 +1,5 @@
 using Crawler.Infrastructure.Messaging;
+using Crawler.Infrastructure.Outbox;
 using Crawler.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -12,7 +13,8 @@ public static class DependencyInjection
 {
     public const string ReadyTag = "ready";
 
-    public static IServiceCollection AddCrawlerInfrastructure(this IServiceCollection services, IConfiguration configuration)
+    /// <summary>PostgreSQL: the EF Core model and the worker's SQL store. Needed by both services.</summary>
+    public static IServiceCollection AddCrawlerPersistence(this IServiceCollection services, IConfiguration configuration)
     {
         var connectionString = configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("ConnectionStrings:Postgres is not configured.");
@@ -22,15 +24,21 @@ public static class DependencyInjection
             options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>()));
         services.AddSingleton<CrawlStore>();
 
+        services.AddHealthChecks().AddCheck<PostgresHealthCheck>("postgres", tags: [ReadyTag]);
+        return services;
+    }
+
+    /// <summary>RabbitMQ and the outbox relay. Only the worker talks to the broker; the API writes to the outbox.</summary>
+    public static IServiceCollection AddCrawlerMessaging(this IServiceCollection services, IConfiguration configuration)
+    {
         services.Configure<RabbitOptions>(configuration.GetSection(RabbitOptions.SectionName));
         services.AddSingleton<RabbitConnection>();
         services.AddSingleton<RabbitPageTaskPublisher>();
         services.AddSingleton<IPageTaskPublisher>(sp => sp.GetRequiredService<RabbitPageTaskPublisher>());
+        services.AddSingleton<OutboxRelay>();
+        services.AddSingleton<OutboxSignal>();
 
-        services.AddHealthChecks()
-            .AddCheck<PostgresHealthCheck>("postgres", tags: [ReadyTag])
-            .AddCheck<RabbitHealthCheck>("rabbitmq", tags: [ReadyTag]);
-
+        services.AddHealthChecks().AddCheck<RabbitHealthCheck>("rabbitmq", tags: [ReadyTag]);
         return services;
     }
 }

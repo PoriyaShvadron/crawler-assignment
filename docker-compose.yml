@@ -30,6 +30,14 @@ services:
     ports: ["8080:8080"]
     depends_on:
       postgres: { condition: service_healthy } # the API needs no broker: it writes tasks to the outbox table
+    healthcheck: &app-healthcheck
+      # The runtime image has no curl/wget: the app binary probes itself (see HealthProbe.cs).
+      # Ready only after the migrations ran, because MigrateAsync completes before the server starts listening.
+      test: ["CMD", "dotnet", "Crawler.Api.dll", "--probe", "http://localhost:8080/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
 
   worker:
     build: { context: ., dockerfile: src/Crawler.Worker/Dockerfile }
@@ -40,13 +48,22 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
-      api: { condition: service_started } # the API applies the DB migrations
+      api: { condition: service_healthy } # the API applies the DB migrations
+    healthcheck:
+      <<: *app-healthcheck
+      test: ["CMD", "dotnet", "Crawler.Worker.dll", "--probe", "http://localhost:8080/health/ready"]
     # scale out with: docker compose up --scale worker=3 (remove the ports mapping first)
 
   web:
     build: { context: web }
     ports: ["3000:80"]
-    depends_on: [api]
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
 
 volumes:
   pgdata:

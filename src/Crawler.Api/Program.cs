@@ -5,6 +5,8 @@ using Crawler.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 
+if (await HealthProbe.TryRunAsync(args) is { } probeExitCode) return probeExitCode; // Docker HEALTHCHECK
+
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Logging.ClearProviders().AddJsonConsole(o =>
@@ -30,6 +32,7 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = c => c
 
 await MigrateAsync(app);
 app.Run();
+return 0;
 
 // The API owns the schema. Retries cover the database still starting up.
 static async Task MigrateAsync(WebApplication app)

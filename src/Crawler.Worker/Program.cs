@@ -1,5 +1,6 @@
 ﻿using Crawler.Infrastructure;
 using Crawler.Worker.Crawling;
+using Crawler.Worker.Jobs;
 using Crawler.Worker.Messaging;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Http.Resilience;
@@ -17,6 +18,8 @@ builder.Services.AddCrawlerPersistence(builder.Configuration);
 builder.Services.AddCrawlerMessaging(builder.Configuration);
 builder.Services.Configure<OutboxOptions>(builder.Configuration.GetSection(OutboxOptions.SectionName));
 builder.Services.AddHostedService<OutboxRelayService>();
+builder.Services.Configure<ReaperOptions>(builder.Configuration.GetSection(ReaperOptions.SectionName));
+builder.Services.AddHostedService<StalledJobReaper>();
 
 var crawl = builder.Configuration.GetSection(CrawlOptions.SectionName).Get<CrawlOptions>() ?? new CrawlOptions();
 builder.Services.Configure<CrawlOptions>(builder.Configuration.GetSection(CrawlOptions.SectionName));

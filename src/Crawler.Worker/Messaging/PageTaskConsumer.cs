@@ -20,7 +20,7 @@ public sealed class ConsumerState : IHealthCheck
 ///   success                      -> ack
 ///   poison (can never succeed)   -> reject without requeue -> DLQ
 ///   any other failure (transient)-> re-publish to the delayed retry queue with x-attempt+1, then ack;
-///                                   after MaxAttempts -> reject -> DLQ
+///                                   after MaxAttempts -> record the page as Failed, reject -> DLQ
 /// </summary>
 public sealed class PageTaskConsumer(
     RabbitConnection connection,
@@ -76,25 +76,35 @@ public sealed class PageTaskConsumer(
     private async Task OnReceivedAsync(IChannel channel, BasicDeliverEventArgs delivery, CancellationToken ct)
     {
         var attempt = ReadAttempt(delivery.BasicProperties);
+
+        CrawlPageTask task;
         try
         {
-            var task = Deserialize(delivery.Body);
-            using var scope = logger.BeginScope(new Dictionary<string, object>
-            {
-                ["JobId"] = task.JobId,
-                ["PageId"] = task.PageId,
-                ["CorrelationId"] = task.CorrelationId,
-                ["Attempt"] = attempt
-            });
+            task = Deserialize(delivery.Body);
+        }
+        catch (PoisonMessageException ex)
+        {
+            await DeadLetterPoisonAsync(channel, delivery, ex);
+            return;
+        }
 
+        using var scope = logger.BeginScope(new Dictionary<string, object>
+        {
+            ["JobId"] = task.JobId,
+            ["PageId"] = task.PageId,
+            ["CorrelationId"] = task.CorrelationId,
+            ["Attempt"] = attempt
+        });
+
+        try
+        {
             await using var services = scopes.CreateAsyncScope();
             await services.ServiceProvider.GetRequiredService<PageTaskHandler>().HandleAsync(task, ct);
             await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, ct);
         }
         catch (PoisonMessageException ex)
         {
-            logger.LogError(ex, "Poison message {MessageId} dead-lettered: {Reason}", delivery.BasicProperties.MessageId, ex.Message);
-            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false, CancellationToken.None);
+            await DeadLetterPoisonAsync(channel, delivery, ex);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -102,16 +112,23 @@ public sealed class PageTaskConsumer(
         }
         catch (Exception ex)
         {
-            await RetryOrDeadLetterAsync(channel, delivery, attempt, ex);
+            await RetryOrDeadLetterAsync(channel, delivery, task, attempt, ex);
         }
     }
 
-    private async Task RetryOrDeadLetterAsync(IChannel channel, BasicDeliverEventArgs delivery, int attempt, Exception error)
+    private async Task DeadLetterPoisonAsync(IChannel channel, BasicDeliverEventArgs delivery, PoisonMessageException error)
+    {
+        logger.LogError(error, "Poison message {MessageId} dead-lettered: {Reason}", delivery.BasicProperties.MessageId, error.Message);
+        await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false, CancellationToken.None);
+    }
+
+    private async Task RetryOrDeadLetterAsync(IChannel channel, BasicDeliverEventArgs delivery, CrawlPageTask task, int attempt, Exception error)
     {
         var props = delivery.BasicProperties;
         if (attempt >= connection.Options.MaxAttempts)
         {
             logger.LogError(error, "Message {MessageId} failed {Attempt} times; dead-lettered", props.MessageId, attempt);
+            await GiveUpOnPageAsync(task, error);
             await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false, CancellationToken.None);
             return;
         }
@@ -127,6 +144,25 @@ public sealed class PageTaskConsumer(
             // Broker trouble: hand the message back untouched rather than lose it.
             logger.LogError(publishError, "Could not schedule retry for {MessageId}; requeueing", props.MessageId);
             await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: true, CancellationToken.None);
+        }
+    }
+
+    /// <summary>
+    /// The message still goes to the DLQ for inspection, but the page is recorded as Failed so the job is not left
+    /// waiting for it. If even that write fails (typically: the database is the reason the task kept failing),
+    /// the stalled-job reaper fails the job later.
+    /// </summary>
+    private async Task GiveUpOnPageAsync(CrawlPageTask task, Exception error)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await using var services = scopes.CreateAsyncScope();
+            await services.ServiceProvider.GetRequiredService<PageTaskHandler>().GiveUpAsync(task, error.Message, timeout.Token);
+        }
+        catch (Exception recordError)
+        {
+            logger.LogError(recordError, "Could not record the abandoned page; the reaper will fail the job if it stalls");
         }
     }
 

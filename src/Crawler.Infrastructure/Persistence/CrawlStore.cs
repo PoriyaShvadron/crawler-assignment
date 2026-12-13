@@ -41,7 +41,7 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
     public async Task<TaskContext?> BeginTaskAsync(Guid jobId, Guid pageId, CancellationToken ct)
     {
         const string sql = """
-            UPDATE jobs SET status = 'Running', started_at = now() WHERE id = @job AND status = 'Pending';
+            UPDATE jobs SET status = 'Running', started_at = now(), last_activity_at = now() WHERE id = @job AND status = 'Pending';
 
             SELECT j.status, j.max_depth, j.start_host, p.status
             FROM jobs j JOIN pages p ON p.job_id = j.id
@@ -90,6 +90,45 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
         var status = await UpdateJobProgressAsync(connection, tx, job, result, newPages.Count, ct);
         await tx.CommitAsync(ct);
         return new PageCompletion(true, newPages, status);
+    }
+
+    /// <summary>
+    /// Fails every Pending/Running job that recorded nothing for <paramref name="stallTimeout"/>, and marks its
+    /// still-queued pages Failed, in one statement. This is the safety net for a task that never completes:
+    /// lost outside the outbox, or dead-lettered while the database was unreachable.
+    ///
+    /// Safe against a worker finishing a page at the same moment: both take the job's row lock, and under
+    /// READ COMMITTED the <c>WHERE</c> is re-checked after the lock is acquired, so a job whose
+    /// <c>last_activity_at</c> was just refreshed is not reaped, and a page result arriving after the reap
+    /// sees a terminal job and is discarded.
+    /// </summary>
+    /// <returns>The ids of the jobs that were failed.</returns>
+    public async Task<IReadOnlyList<Guid>> FailStalledJobsAsync(TimeSpan stallTimeout, CancellationToken ct)
+    {
+        const string sql = """
+            WITH stalled AS (
+                UPDATE jobs
+                SET status = 'Failed', completed_at = now(),
+                    failure_reason = 'No progress for ' || @minutes || ' minutes; remaining pages were abandoned.'
+                WHERE status IN ('Pending', 'Running') AND last_activity_at < now() - @timeout
+                RETURNING id
+            ), abandoned AS (
+                UPDATE pages p
+                SET status = 'Failed', error = 'Not processed: the job stalled', crawled_at = now()
+                FROM stalled s
+                WHERE p.job_id = s.id AND p.status = 'Queued'
+            )
+            SELECT id FROM stalled
+            """;
+
+        await using var command = dataSource.CreateCommand(sql);
+        command.Parameters.AddWithValue("timeout", stallTimeout);
+        command.Parameters.AddWithValue("minutes", ((int)Math.Round(stallTimeout.TotalMinutes)).ToString());
+
+        var jobs = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) jobs.Add(reader.GetGuid(0));
+        return jobs;
     }
 
     private sealed record LockedJob(JobStatus Status, int MaxPages, int PagesTotal, int PagesProcessed);
@@ -217,7 +256,7 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
 
         const string sql = """
             UPDATE jobs
-            SET pages_total = @total, pages_processed = @processed, status = @status,
+            SET pages_total = @total, pages_processed = @processed, status = @status, last_activity_at = now(),
                 failure_reason = COALESCE(@reason, failure_reason),
                 completed_at = CASE WHEN @finished THEN now() ELSE completed_at END
             WHERE id = @job

@@ -72,6 +72,10 @@ namespace Crawler.Infrastructure.Persistence.Migrations
                         .HasColumnType("text")
                         .HasColumnName("input_url");
 
+                    b.Property<DateTimeOffset>("LastActivityAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_activity_at");
+
                     b.Property<int>("MaxDepth")
                         .HasColumnType("integer")
                         .HasColumnName("max_depth");
@@ -104,6 +108,10 @@ namespace Crawler.Infrastructure.Persistence.Migrations
                         .HasColumnName("status");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("LastActivityAt")
+                        .HasDatabaseName("ix_jobs_active_last_activity_at")
+                        .HasFilter("status IN ('Pending', 'Running')");
 
                     b.HasIndex("CreatedAt", "Id")
                         .IsDescending()

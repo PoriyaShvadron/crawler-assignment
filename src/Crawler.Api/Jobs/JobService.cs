@@ -21,13 +21,15 @@ public sealed class JobService(CrawlerDbContext db, ILogger<JobService> logger)
     /// </summary>
     public async Task<Guid> CreateAsync(string normalizedUrl, string inputUrl, int maxDepth, CancellationToken ct)
     {
+        var now = DateTimeOffset.UtcNow;
         var job = new CrawlJob
         {
             Id = Guid.NewGuid(),
             InputUrl = inputUrl,
             StartHost = new Uri(normalizedUrl).Host,
             MaxDepth = maxDepth,
-            CreatedAt = DateTimeOffset.UtcNow,
+            CreatedAt = now,
+            LastActivityAt = now,
             PagesTotal = 1
         };
         var root = new CrawlPage { Id = Guid.NewGuid(), JobId = job.Id, Url = normalizedUrl, NormalizedUrl = normalizedUrl, Depth = 0 };

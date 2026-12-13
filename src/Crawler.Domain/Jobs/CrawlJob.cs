@@ -35,6 +35,9 @@ public sealed class CrawlJob
     public DateTimeOffset? StartedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
 
+    /// <summary>Last time the job started or recorded a page. A Pending/Running job idle for too long is failed by the reaper.</summary>
+    public DateTimeOffset LastActivityAt { get; set; }
+
     /// <summary>Pages accepted for crawling (bounded by <see cref="MaxPages"/>).</summary>
     public int PagesTotal { get; set; }
 

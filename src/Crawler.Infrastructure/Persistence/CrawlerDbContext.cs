@@ -27,6 +27,7 @@ public sealed class CrawlerDbContext(DbContextOptions<CrawlerDbContext> options)
             job.Property(j => j.CreatedAt).HasColumnName("created_at");
             job.Property(j => j.StartedAt).HasColumnName("started_at");
             job.Property(j => j.CompletedAt).HasColumnName("completed_at");
+            job.Property(j => j.LastActivityAt).HasColumnName("last_activity_at");
             job.Property(j => j.PagesTotal).HasColumnName("pages_total");
             job.Property(j => j.PagesProcessed).HasColumnName("pages_processed");
 
@@ -34,6 +35,11 @@ public sealed class CrawlerDbContext(DbContextOptions<CrawlerDbContext> options)
             job.HasIndex(j => new { j.CreatedAt, j.Id })
                 .IsDescending(true, true)
                 .HasDatabaseName("ix_jobs_created_at_id");
+
+            // Stalled-job reaper: only active jobs are indexed, so the index stays small however long the history gets.
+            job.HasIndex(j => j.LastActivityAt)
+                .HasFilter("status IN ('Pending', 'Running')")
+                .HasDatabaseName("ix_jobs_active_last_activity_at");
         });
 
         modelBuilder.Entity<CrawlPage>(page =>

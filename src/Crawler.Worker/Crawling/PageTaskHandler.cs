@@ -51,6 +51,18 @@ public sealed class PageTaskHandler(
             result.Status, task.Url, result.TotalLinks, result.InternalLinks, completion.NewPages.Count, completion.JobStatus);
     }
 
+    /// <summary>
+    /// Called when a task has used up its delivery attempts: records the page as Failed so the job can still
+    /// complete (or fail, for the start page) instead of waiting for the reaper. Same guarded write as a normal
+    /// result, so it is a no-op if the page was recorded in the meantime.
+    /// </summary>
+    public async Task GiveUpAsync(CrawlPageTask task, string reason, CancellationToken ct)
+    {
+        var result = Result(task, PageStatus.Failed, null, $"Gave up after repeated failures: {reason}", []);
+        var completion = await store.CompletePageAsync(result, maxDepth: 0, ct);
+        logger.LogWarning("Gave up on page {Url}: recorded={Applied} job={JobStatus}", task.Url, completion.Applied, completion.JobStatus);
+    }
+
     private async Task<PageResult> CrawlAsync(CrawlPageTask task, string startHost, CancellationToken ct)
     {
         var fetch = await fetcher.FetchAsync(task.Url, ct);

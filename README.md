@@ -7,7 +7,7 @@ shows progress, the resulting page tree with each page's **Domain Link Ratio**, 
 
 - **Run:** `docker compose up --build`, then open http://localhost:3000.
 - **Built:** every required item, plus the optional cancel and CI. Crawl API and Crawl Worker are separate services,
-  connected through RabbitMQ. They use PostgreSQL, and there are 157 tests (unit tests, and integration tests against
+  connected through RabbitMQ. They use PostgreSQL, and there are 159 tests (unit tests, and integration tests against
   real PostgreSQL and RabbitMQ).
 - **Focus:** correctness under at-least-once delivery. The worker is idempotent through database guards, there are
   delayed retries, a DLQ, and a transactional outbox, and no job can be left stuck in `Running`.
@@ -224,9 +224,10 @@ The original plan, with the time budget, the parallel tracks and the cut order, 
 
 - **A start URL that redirects to another host** is crawled as one page with ratio 0, because the starting domain is
   the host the user entered. A `www.` difference and `http` → `https` are absorbed.
-- **A page's depth and parent come from the first page that recorded it**, not the nearest one. With the default
-  `maxDepth` of 2 the set of crawled pages is the same either way. With `maxDepth` ≥ 3, a page can be stored one level
-  too deep, and its links then not followed. Details and the planned fix:
+- **A page's depth follows the shortest path only while the page is still queued.** Pages are crawled concurrently,
+  so a page can be recorded through a longer path first. If a shorter path is found before the page is crawled, its
+  depth and parent are corrected. If it was already crawled, it keeps the deeper level, and with `maxDepth` ≥ 3 its
+  links may then not be followed. The default `maxDepth` of 2 always crawls the correct set of pages. Details:
   [DESIGN.md – Open issues](docs/DESIGN.md#open-issues).
 - Trailing-slash variants (`/a` vs `/a/`) are different pages. A page reached through a redirect is stored under the
   requested URL.
@@ -237,7 +238,7 @@ The original plan, with the time budget, the parallel tracks and the cut order, 
 **Next, with more time**
 
 1. Metrics (queue depth, outbox backlog, pages/s, DLQ size) and distributed tracing through message headers.
-2. Fix page depth to follow the shortest path ([open issue](docs/DESIGN.md#open-issues)).
+2. Finish the shortest-path depth fix for pages that were already crawled ([open issue](docs/DESIGN.md#open-issues)).
 3. `robots.txt` and a per-host rate limit.
 4. SSE instead of polling, keyset pagination, and a retention job.
 5. A DLQ tool to list and replay dead-lettered tasks from the UI.

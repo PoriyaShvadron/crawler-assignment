@@ -238,27 +238,29 @@ canceled mid-crawl (no page left `Queued`).
 
 ## Open issues
 
-### Page depth comes from the first parent to finish, not the shortest path
+### Page depth follows the shortest path only while the page is still queued
 
-**Status:** known, deferred. It does not affect the default `maxDepth` of 2.
+**Status:** partly fixed. The remaining case does not affect the default `maxDepth` of 2.
 
 **Problem.** A child page is inserted with `depth = parent.depth + 1` by whichever parent records it first
-(`InsertChildPagesAsync`, `ON CONFLICT DO NOTHING`). Pages are processed concurrently, so "first" depends on timing
-rather than on the shortest path. Example with `maxDepth = 3`: Home → A → X and Home → B → C → X, where A is slow.
-C finishes before A and stores X at depth 3 instead of 2. X is then at `maxDepth`, so its links are not followed,
-and a page Y linked from X (true depth 3) is never crawled. X also appears under C instead of A in the tree.
+(`InsertChildPagesAsync`). Pages are processed concurrently, so "first" depends on timing rather than on the shortest
+path. Example with `maxDepth = 3`: Home → A → X and Home → B → C → X, where A is slow. C finishes before A and stores
+X at depth 3 instead of 2. X is then at `maxDepth`, so its links would not be followed, and a page Y linked from X
+(true depth 3) would never be crawled. X would also appear under C instead of A in the tree.
+
+**Fixed: rediscovered while still queued.** When a page is recorded, `PromoteQueuedPagesAsync` lowers the depth of any
+linked page that is still `Queued` at a greater depth, and makes the recording page its parent. The queued message
+still carries the old depth, so `CompletePageAsync` ignores the depth in the message and reads the stored one back
+from the guarded `UPDATE … RETURNING depth`. Both statements run under the job's row lock, so a promotion and the
+page's own completion cannot interleave. Covered by `ShortestPathDepthTests`, which delivers the deep parent first and
+checks the depth, the parent and that Y is crawled.
+
+**Still open: rediscovered after it was already crawled too deep.** If X was crawled at depth 3 before A finished, it
+keeps depth 3 and its links are not followed. Fixing this means following the page's links again, which means
+reopening its children and adjusting `pages_total` / completion detection, which currently relies on each page being
+processed exactly once (about 1.5 h, higher risk). The alternative, level-by-level crawling with a barrier per depth,
+removes the issue entirely but changes the processing model.
 
 **Why the default is unaffected.** Depth-1 pages are inserted by the start page before any other page has been
 crawled, so they always get depth 1. With `maxDepth = 2`, the set of crawled pages is therefore always correct.
 Only the parent a depth-2 page is shown under can differ between runs.
-
-**Planned fix, in two steps.**
-1. *Rediscovered while still queued* (low risk, about 30–40 min): change the child insert to
-   `ON CONFLICT (job_id, normalized_url) DO UPDATE SET depth = excluded.depth, parent_page_id = excluded.parent_page_id
-   WHERE pages.status = 'Queued' AND pages.depth > excluded.depth`. The handler must then take the depth from the
-   database (`BeginTaskAsync`) instead of the message, because the queued message still carries the old depth.
-   Add an integration test that delivers the deep parent first and checks the depth, the parent and that Y is crawled.
-2. *Rediscovered after it was already crawled too deep* (higher risk, about 1.5 h): the page's links must be
-   followed again, which means reopening its children and adjusting `pages_total` / completion detection, which
-   currently relies on each page being processed exactly once. The alternative, level-by-level crawling with a barrier
-   per depth, removes the issue entirely but changes the processing model.

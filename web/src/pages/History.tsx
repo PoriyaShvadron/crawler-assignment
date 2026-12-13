@@ -58,6 +58,7 @@ export function History() {
                   <th>Input URL</th>
                   <th>Status</th>
                   <th>Created</th>
+                  <th>Started</th>
                   <th>Completed</th>
                   <th className="num">Pages</th>
                 </tr>
@@ -74,6 +75,7 @@ export function History() {
                       <StatusBadge status={job.status} />
                     </td>
                     <td>{formatDate(job.createdAt)}</td>
+                    <td>{formatDate(job.startedAt)}</td>
                     <td>{formatDate(job.completedAt)}</td>
                     <td className="num">
                       {job.pagesProcessed} / {job.pagesTotal}

@@ -75,16 +75,23 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
         var job = await LockJobAsync(connection, tx, result.JobId, ct);
         if (job is null || job.Status.IsTerminal()) return PageCompletion.NotApplied(job?.Status ?? JobStatus.Failed);
 
-        if (!await TryMarkPageDoneAsync(connection, tx, result, ct)) return PageCompletion.NotApplied(job.Status);
+        // The stored depth is authoritative: it may have been lowered since the task was published.
+        if (await TryMarkPageDoneAsync(connection, tx, result, ct) is not { } depth) return PageCompletion.NotApplied(job.Status);
+        result = result with { Depth = depth };
 
         await InsertEdgesAsync(connection, tx, result, ct);
 
         IReadOnlyList<QueuedPage> newPages = [];
-        var budget = job.MaxPages - job.PagesTotal;
-        if (result.Status == PageStatus.Crawled && result.Depth < maxDepth && budget > 0)
+        if (result.Status == PageStatus.Crawled && result.Depth < maxDepth)
         {
-            newPages = await InsertChildPagesAsync(connection, tx, result, budget, ct);
-            await EnqueueTasksAsync(connection, tx, result, newPages, ct);
+            await PromoteQueuedPagesAsync(connection, tx, result, ct);
+
+            var budget = job.MaxPages - job.PagesTotal;
+            if (budget > 0)
+            {
+                newPages = await InsertChildPagesAsync(connection, tx, result, budget, ct);
+                await EnqueueTasksAsync(connection, tx, result, newPages, ct);
+            }
         }
 
         var status = await UpdateJobProgressAsync(connection, tx, job, result, newPages.Count, ct);
@@ -145,14 +152,18 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
         return new LockedJob(Enum.Parse<JobStatus>(reader.GetString(0)), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3));
     }
 
-    /// <summary>The status guard makes a duplicate delivery a no-op and keeps the counters exact.</summary>
-    private static async Task<bool> TryMarkPageDoneAsync(NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, CancellationToken ct)
+    /// <summary>
+    /// The status guard makes a duplicate delivery a no-op and keeps the counters exact.
+    /// Returns the page's stored depth, or null when the page was already recorded.
+    /// </summary>
+    private static async Task<int?> TryMarkPageDoneAsync(NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, CancellationToken ct)
     {
         const string sql = """
             UPDATE pages
             SET status = @status, http_status = @http, error = @error,
                 total_links = @total, internal_links = @internal, domain_link_ratio = @ratio, crawled_at = now()
             WHERE id = @page AND status = 'Queued'
+            RETURNING depth
             """;
 
         var ratio = new Domain.Urls.LinkRatio(result.TotalLinks, result.InternalLinks).Value;
@@ -165,7 +176,7 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
         command.Parameters.AddWithValue("total", result.TotalLinks);
         command.Parameters.AddWithValue("internal", result.InternalLinks);
         command.Parameters.AddWithValue("ratio", ratio);
-        return await command.ExecuteNonQueryAsync(ct) == 1;
+        return await command.ExecuteScalarAsync(ct) is int depth ? depth : null;
     }
 
     private static async Task InsertEdgesAsync(NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, CancellationToken ct)
@@ -184,6 +195,32 @@ public sealed class CrawlStore(NpgsqlDataSource dataSource)
         command.Parameters.AddWithValue("page", result.PageId);
         command.Parameters.AddWithValue("urls", result.Links.Select(l => l.Url).ToArray());
         command.Parameters.AddWithValue("internals", result.Links.Select(l => l.IsInternal).ToArray());
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>
+    /// Pages run concurrently, so a page may first be recorded through a longer path than its shortest one.
+    /// While such a page is still queued, a shorter path found later lowers its depth and becomes its parent,
+    /// so it is crawled at its true depth and its links are followed. Runs under the job's row lock, like the
+    /// guarded update in <see cref="TryMarkPageDoneAsync"/>, which reads the depth back when the page completes.
+    /// A page already recorded keeps its depth (see the open issue in docs/DESIGN.md).
+    /// </summary>
+    private static async Task PromoteQueuedPagesAsync(NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, CancellationToken ct)
+    {
+        var candidates = result.Links.Where(l => l.IsInternal).Select(l => l.Url).ToArray();
+        if (candidates.Length == 0) return;
+
+        const string sql = """
+            UPDATE pages
+            SET depth = @depth, parent_page_id = @page
+            WHERE job_id = @job AND normalized_url = ANY(@urls) AND status = 'Queued' AND depth > @depth
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        command.Parameters.AddWithValue("job", result.JobId);
+        command.Parameters.AddWithValue("page", result.PageId);
+        command.Parameters.AddWithValue("depth", result.Depth + 1);
+        command.Parameters.AddWithValue("urls", candidates);
         await command.ExecuteNonQueryAsync(ct);
     }
 

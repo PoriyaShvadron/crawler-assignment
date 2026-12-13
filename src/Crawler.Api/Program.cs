@@ -15,6 +15,7 @@ builder.Logging.ClearProviders().AddJsonConsole(o =>
 
 builder.Services.AddCrawlerInfrastructure(builder.Configuration);
 builder.Services.AddScoped<JobService>();
+builder.Services.Configure<CrawlPolicyOptions>(builder.Configuration.GetSection(CrawlPolicyOptions.SectionName));
 builder.Services.AddProblemDetails();
 builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 

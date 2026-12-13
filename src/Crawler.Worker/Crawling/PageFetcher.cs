@@ -11,6 +11,9 @@ public sealed class CrawlOptions
     public int MaxRetries { get; set; } = 3;
     public int TotalTimeoutSeconds { get; set; } = 60;
     public int MaxResponseBytes { get; set; } = 2 * 1024 * 1024;
+
+    /// <summary>SSRF guard switch. Keep false anywhere but a developer machine.</summary>
+    public bool AllowPrivateNetworks { get; set; }
 }
 
 public enum FetchOutcome { Html, NotHtml, Failed }
@@ -91,6 +94,7 @@ public sealed class HttpPageFetcher(HttpClient http, IOptions<CrawlOptions> opti
 
     private static string Describe(Exception ex) => ex switch
     {
+        _ when GuardedConnector.FindBlocked(ex) is { } blocked => $"Blocked: {blocked.Message}",
         OperationCanceledException or TimeoutException => "Request timed out",
         HttpRequestException http => $"Request failed: {http.Message}",
         _ => $"{ex.GetType().Name}: {ex.Message}"

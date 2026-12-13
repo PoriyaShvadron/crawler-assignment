@@ -29,17 +29,22 @@ builder.Services
     {
         AllowAutoRedirect = true,
         MaxAutomaticRedirections = 5,
-        AutomaticDecompression = System.Net.DecompressionMethods.All
+        AutomaticDecompression = System.Net.DecompressionMethods.All,
+        ConnectCallback = GuardedConnector.Create(crawl.AllowPrivateNetworks) // SSRF guard, applies to redirects too
     })
     .AddResilienceHandler("page-fetch", pipeline =>
     {
-        // Transient = 5xx, 408, 429, network errors and per-attempt timeouts (HttpRetryStrategyOptions defaults).
+        // Transient = 5xx, 408, 429, network errors and per-attempt timeouts, except an SSRF refusal,
+        // which would be refused again on every attempt.
         pipeline.AddRetry(new HttpRetryStrategyOptions
         {
             MaxRetryAttempts = crawl.MaxRetries,
             BackoffType = DelayBackoffType.Exponential,
             Delay = TimeSpan.FromMilliseconds(500),
-            UseJitter = true
+            UseJitter = true,
+            ShouldHandle = args => ValueTask.FromResult(
+                GuardedConnector.FindBlocked(args.Outcome.Exception) is null &&
+                HttpClientResiliencePredicates.IsTransient(args.Outcome))
         });
         pipeline.AddTimeout(TimeSpan.FromSeconds(crawl.AttemptTimeoutSeconds));
     });

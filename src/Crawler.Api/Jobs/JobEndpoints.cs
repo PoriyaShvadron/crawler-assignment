@@ -1,4 +1,13 @@
+using Microsoft.Extensions.Options;
+
 namespace Crawler.Api.Jobs;
+
+/// <summary>Same "Crawl" section the worker reads, so one setting switches the SSRF guard in both services.</summary>
+public sealed class CrawlPolicyOptions
+{
+    public const string SectionName = "Crawl";
+    public bool AllowPrivateNetworks { get; set; }
+}
 
 public static class JobEndpoints
 {
@@ -6,9 +15,9 @@ public static class JobEndpoints
     {
         var jobs = app.MapGroup("/api/jobs");
 
-        jobs.MapPost("/", async (CreateJobRequest request, JobService service, CancellationToken ct) =>
+        jobs.MapPost("/", async (CreateJobRequest request, JobService service, IOptions<CrawlPolicyOptions> policy, CancellationToken ct) =>
         {
-            if (!JobService.TryValidate(request, out var url, out var maxDepth, out var errors))
+            if (!JobService.TryValidate(request, policy.Value.AllowPrivateNetworks, out var url, out var maxDepth, out var errors))
                 return Results.ValidationProblem(errors);
 
             try

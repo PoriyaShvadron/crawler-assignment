@@ -129,7 +129,12 @@ public sealed class JobService(CrawlerDbContext db, IPageTaskPublisher publisher
         return await db.Jobs.AnyAsync(j => j.Id == jobId, ct) ? CancelResult.AlreadyFinished : CancelResult.NotFound;
     }
 
-    public static bool TryValidate(CreateJobRequest request, out string normalizedUrl, out int maxDepth, out Dictionary<string, string[]> errors)
+    /// <param name="allowPrivateNetworks">
+    /// When false, <c>localhost</c> and literal private IPs are refused here with a clear message. Host names that
+    /// resolve to private addresses are refused by the worker's connect guard, which is the authoritative check.
+    /// </param>
+    public static bool TryValidate(CreateJobRequest request, bool allowPrivateNetworks,
+        out string normalizedUrl, out int maxDepth, out Dictionary<string, string[]> errors)
     {
         errors = [];
         normalizedUrl = "";
@@ -137,6 +142,8 @@ public sealed class JobService(CrawlerDbContext db, IPageTaskPublisher publisher
 
         if (!UrlNormalizer.TryNormalize(request.Url, out var normalized))
             errors["url"] = ["url must be an absolute http or https URL."];
+        else if (!allowPrivateNetworks && AddressPolicy.IsObviouslyPrivateHost(new Uri(normalized).Host))
+            errors["url"] = ["url must point to a public host (localhost and private addresses are not crawled)."];
         else
             normalizedUrl = normalized;
 

@@ -27,6 +27,7 @@ services:
     environment: &app-env
       ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=crawler;Username=crawler;Password=crawler
       RabbitMq__Host: rabbitmq
+      Crawl__AllowPrivateNetworks: "false" # SSRF guard; "true" lets you crawl localhost / LAN sites
     ports: ["8080:8080"]
     depends_on: &app-deps
       postgres: { condition: service_healthy }

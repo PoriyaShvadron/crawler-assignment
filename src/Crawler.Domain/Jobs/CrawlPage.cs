@@ -8,7 +8,9 @@ public enum PageStatus
     /// <summary>Fetch failed after HTTP retries (4xx/5xx, timeout, DNS...).</summary>
     Failed,
     /// <summary>Fetched but not HTML, so not parsed.</summary>
-    Skipped
+    Skipped,
+    /// <summary>Still waiting when the job was canceled; never fetched.</summary>
+    Canceled
 }
 
 public sealed class CrawlPage

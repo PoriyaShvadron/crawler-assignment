@@ -147,6 +147,12 @@ public class CrawlPipelineTests(PostgresFixture postgres)
         Assert.Equal(JobStatus.Canceled, job.Status);
         Assert.Equal(1, job.PagesProcessed);
         Assert.Single(harness.Site.Requests);
+
+        // Nothing is left waiting: the root keeps its result, every page that was still queued is Canceled.
+        var pages = await db.Pages.AsNoTracking().Where(p => p.JobId == jobId).ToListAsync();
+        Assert.Equal(PageStatus.Crawled, pages.Single(p => p.Depth == 0).Status);
+        Assert.NotEmpty(pages.Where(p => p.Depth > 0));
+        Assert.All(pages.Where(p => p.Depth > 0), p => Assert.Equal(PageStatus.Canceled, p.Status));
     }
 
     [Fact]
@@ -179,5 +185,20 @@ public class CrawlPipelineTests(PostgresFixture postgres)
         Assert.Equal(total, page.TotalLinks);
         Assert.Equal(internalLinks, page.InternalLinks);
         Assert.Equal(ratio, page.DomainLinkRatio);
+    }
+
+    [Theory]
+    [InlineData(int.MaxValue)]
+    [InlineData(1_000_000)]
+    public async Task History_page_far_past_the_end_is_empty(int page)
+    {
+        var harness = new CrawlHarness(postgres);
+        await harness.CreateJobAsync();
+
+        await using var db = postgres.CreateDbContext();
+        var history = await harness.CreateJobService(db).ListAsync(page, pageSize: 20, default);
+
+        Assert.Empty(history.Items);
+        Assert.True(history.Total >= 1);
     }
 }

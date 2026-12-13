@@ -6,9 +6,16 @@ namespace Crawler.Domain.Urls;
 /// Turns an href found on a page into a canonical absolute http(s) URL used as the de-duplication key.
 /// Rules: resolve against the base URL, drop the fragment, lower-case scheme and host,
 /// drop default ports, empty path becomes "/". Query string and path case are preserved.
+/// URLs longer than <see cref="MaxLength"/> are rejected.
 /// </summary>
 public static class UrlNormalizer
 {
+    /// <summary>
+    /// Normalized URLs are index keys (the de-duplication key of pages, the primary key of edges), and PostgreSQL
+    /// refuses b-tree entries above roughly 2.7 KB. A normalized URL is ASCII, so this many characters always fit.
+    /// </summary>
+    public const int MaxLength = 2000;
+
     public static bool TryNormalize(Uri baseUri, string? href, [NotNullWhen(true)] out string? normalized)
     {
         normalized = null;
@@ -43,7 +50,10 @@ public static class UrlNormalizer
         if (uri.IsDefaultPort) builder.Port = -1;
         if (string.IsNullOrEmpty(builder.Path)) builder.Path = "/";
 
-        normalized = builder.Uri.AbsoluteUri;
+        var url = builder.Uri.AbsoluteUri;
+        if (url.Length > MaxLength) return false;
+
+        normalized = url;
         return true;
     }
 

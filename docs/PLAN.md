@@ -8,6 +8,9 @@
 >   transaction as the job / page result and published by a relay in the worker. This replaces the recovery in
 >   step 2 of the worker flow (re-publishing queued children on redelivery) and the "publish failure → job `Failed`
 >   + 503" path at job creation. The API no longer talks to RabbitMQ at all.
+> - The retry delay is a per-message expiration on `crawl.page-tasks.delay` (routing key `page-task.delay`), not a
+>   queue TTL on `crawl.page-tasks.retry`, so changing the delay cannot conflict with the queue on the broker.
+> - Pages have a fifth status, `Canceled`, set on pages still waiting when their job is canceled.
 > - Items listed under "cut" below that were implemented afterwards: the outbox, a reaper for stalled jobs
 >   (plus recording dead-lettered pages as `Failed`), SSRF protection, and container health checks.
 

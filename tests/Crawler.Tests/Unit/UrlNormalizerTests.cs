@@ -78,4 +78,23 @@ public class UrlNormalizerTests
     {
         Assert.False(UrlNormalizer.TryNormalize(url, out _));
     }
+
+    [Fact]
+    public void Urls_longer_than_the_limit_are_rejected()
+    {
+        var prefix = "https://example.com/?q=";
+        var atLimit = prefix + new string('a', UrlNormalizer.MaxLength - prefix.Length);
+
+        Assert.True(UrlNormalizer.TryNormalize(atLimit, out var normalized));
+        Assert.Equal(UrlNormalizer.MaxLength, normalized.Length);
+        Assert.False(UrlNormalizer.TryNormalize(atLimit + "a", out _));
+        Assert.False(UrlNormalizer.TryNormalize(new Uri("https://example.com/"), "/?q=" + new string('a', UrlNormalizer.MaxLength), out _));
+    }
+
+    [Fact]
+    public void Limit_applies_to_the_escaped_form()
+    {
+        // Each Hebrew letter becomes 6 ASCII characters (%D7%90) in the normalized URL.
+        Assert.False(UrlNormalizer.TryNormalize("https://example.com/" + new string('א', 400), out _));
+    }
 }

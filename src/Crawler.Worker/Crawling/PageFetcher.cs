@@ -1,4 +1,3 @@
-using System.Text;
 using Microsoft.Extensions.Options;
 
 namespace Crawler.Worker.Crawling;
@@ -82,14 +81,7 @@ public sealed class HttpPageFetcher(HttpClient http, IOptions<CrawlOptions> opti
         {
             buffer.Write(chunk, 0, read);
         }
-        return ResolveEncoding(content.Headers.ContentType?.CharSet).GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
-    }
-
-    private static Encoding ResolveEncoding(string? charset)
-    {
-        if (string.IsNullOrWhiteSpace(charset)) return Encoding.UTF8;
-        try { return Encoding.GetEncoding(charset.Trim('"')); }
-        catch (ArgumentException) { return Encoding.UTF8; }
+        return HtmlDecoder.Decode(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), content.Headers.ContentType?.CharSet);
     }
 
     private static string Describe(Exception ex) => ex switch

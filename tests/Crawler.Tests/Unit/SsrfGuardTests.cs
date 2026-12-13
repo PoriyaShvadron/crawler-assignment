@@ -25,6 +25,13 @@ public class SsrfGuardTests
     [InlineData("fe80::1")]
     [InlineData("::ffff:127.0.0.1")] // IPv4-mapped loopback
     [InlineData("::ffff:10.0.0.1")]
+    [InlineData("fec0::1")]                 // site-local
+    [InlineData("::169.254.169.254")]       // IPv4-compatible
+    [InlineData("64:ff9b::a9fe:a9fe")]      // NAT64 -> 169.254.169.254
+    [InlineData("64:ff9b::808:808")]        // NAT64 is refused whatever it embeds
+    [InlineData("64:ff9b:1::a00:1")]        // local-use NAT64 -> 10.0.0.1
+    [InlineData("2002:a9fe:a9fe::1")]       // 6to4 -> 169.254.169.254
+    [InlineData("2001:0:4136:e378:8000:63bf:3fff:fdd2")] // Teredo
     public void Non_public_addresses_are_blocked(string address) =>
         Assert.False(AddressPolicy.IsPublic(IPAddress.Parse(address)));
 
@@ -36,6 +43,8 @@ public class SsrfGuardTests
     [InlineData("100.128.0.1")]    // just above 100.64/10
     [InlineData("2606:2800:21f:cb07:6820:80da:af6b:8b2c")]
     [InlineData("::ffff:8.8.8.8")]
+    [InlineData("2001:4860:4860::8888")] // 2001:4860::/32 is not Teredo (2001::/32)
+    [InlineData("2003::1")]              // just above 6to4 (2002::/16)
     public void Public_addresses_are_allowed(string address) =>
         Assert.True(AddressPolicy.IsPublic(IPAddress.Parse(address)));
 

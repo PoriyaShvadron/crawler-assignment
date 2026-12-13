@@ -56,9 +56,12 @@ public sealed class JobService(CrawlerDbContext db, ILogger<JobService> logger)
         pageSize = Math.Clamp(pageSize, 1, MaxPageSize);
 
         var total = await db.Jobs.CountAsync(ct);
+        var offset = (long)(page - 1) * pageSize; // long: a huge page number must not overflow into a negative OFFSET
+        if (offset >= total) return new JobHistoryPage([], page, pageSize, total);
+
         var jobs = await db.Jobs.AsNoTracking()
             .OrderByDescending(j => j.CreatedAt).ThenByDescending(j => j.Id) // matches ix_jobs_created_at_id
-            .Skip((page - 1) * pageSize).Take(pageSize)
+            .Skip((int)offset).Take(pageSize)
             .ToListAsync(ct);
 
         return new JobHistoryPage(jobs.Select(JobSummary.From).ToList(), page, pageSize, total);
@@ -96,20 +99,31 @@ public sealed class JobService(CrawlerDbContext db, ILogger<JobService> logger)
     }
 
     /// <summary>
-    /// A single guarded UPDATE, so it cannot race with the worker completing the job.
+    /// One transaction: a guarded UPDATE of the job, so it cannot race with the worker completing it, then every page
+    /// still waiting becomes <see cref="PageStatus.Canceled"/>, so no page of a finished job is left Queued.
+    /// The job UPDATE takes the job's row lock, the same lock the worker holds while recording a page: a page result
+    /// either commits before the cancel (and stays) or sees a terminal job afterwards and is discarded.
     /// Workers notice the terminal status on their next task and drop it.
     /// </summary>
     public async Task<CancelResult> CancelAsync(Guid jobId, CancellationToken ct)
     {
+        var now = DateTimeOffset.UtcNow;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+
         var updated = await db.Jobs
             .Where(j => j.Id == jobId && (j.Status == JobStatus.Pending || j.Status == JobStatus.Running))
             .ExecuteUpdateAsync(s => s
                 .SetProperty(j => j.Status, JobStatus.Canceled)
-                .SetProperty(j => j.CompletedAt, DateTimeOffset.UtcNow), ct);
+                .SetProperty(j => j.CompletedAt, now), ct);
 
         if (updated == 1)
         {
-            logger.LogInformation("Job {JobId} canceled", jobId);
+            var pages = await db.Pages
+                .Where(p => p.JobId == jobId && p.Status == PageStatus.Queued)
+                .ExecuteUpdateAsync(s => s.SetProperty(p => p.Status, PageStatus.Canceled), ct);
+            await tx.CommitAsync(ct);
+
+            logger.LogInformation("Job {JobId} canceled; {CanceledPages} waiting pages canceled", jobId, pages);
             return CancelResult.Canceled;
         }
         return await db.Jobs.AnyAsync(j => j.Id == jobId, ct) ? CancelResult.AlreadyFinished : CancelResult.NotFound;
@@ -127,7 +141,7 @@ public sealed class JobService(CrawlerDbContext db, ILogger<JobService> logger)
         maxDepth = request.MaxDepth ?? CrawlJob.DefaultMaxDepth;
 
         if (!UrlNormalizer.TryNormalize(request.Url, out var normalized))
-            errors["url"] = ["url must be an absolute http or https URL."];
+            errors["url"] = [$"url must be an absolute http or https URL of at most {UrlNormalizer.MaxLength} characters."];
         else if (!allowPrivateNetworks && AddressPolicy.IsObviouslyPrivateHost(new Uri(normalized).Host))
             errors["url"] = ["url must point to a public host (localhost and private addresses are not crawled)."];
         else

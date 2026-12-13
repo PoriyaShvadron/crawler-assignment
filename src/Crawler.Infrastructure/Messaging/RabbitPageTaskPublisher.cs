@@ -37,14 +37,18 @@ public sealed class RabbitPageTaskPublisher(RabbitConnection connection) : IPage
         }
     }
 
-    /// <summary>Re-publishes a raw body to the delayed retry queue with an incremented attempt counter.</summary>
+    /// <summary>
+    /// Re-publishes a raw body to the delay queue with an incremented attempt counter. The message expires there
+    /// after <see cref="RabbitOptions.RetryDelayMs"/> and is then dead-lettered back to the task queue.
+    /// </summary>
     public async Task PublishRetryAsync(ReadOnlyMemory<byte> body, string? messageId, string? correlationId, int attempt, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
         try
         {
             var channel = await GetChannelAsync(ct);
-            await PublishAsync(channel, RabbitTopology.RetryRoutingKey, messageId, correlationId, attempt, body, ct);
+            await PublishAsync(channel, RabbitTopology.RetryRoutingKey, messageId, correlationId, attempt, body, ct,
+                expiration: TimeSpan.FromMilliseconds(connection.Options.RetryDelayMs));
         }
         finally
         {
@@ -53,7 +57,7 @@ public sealed class RabbitPageTaskPublisher(RabbitConnection connection) : IPage
     }
 
     private static ValueTask PublishAsync(IChannel channel, string routingKey, string? messageId, string? correlationId,
-        int attempt, ReadOnlyMemory<byte> body, CancellationToken ct)
+        int attempt, ReadOnlyMemory<byte> body, CancellationToken ct, TimeSpan? expiration = null)
     {
         var properties = new BasicProperties
         {
@@ -61,10 +65,17 @@ public sealed class RabbitPageTaskPublisher(RabbitConnection connection) : IPage
             ContentType = "application/json",
             MessageId = messageId,
             CorrelationId = correlationId,
-            Headers = new Dictionary<string, object?> { [RabbitTopology.AttemptHeader] = attempt }
+            Headers = new Dictionary<string, object?> { [RabbitTopology.AttemptHeader] = attempt },
+            Expiration = FormatExpiration(expiration)
         };
         return channel.BasicPublishAsync(RabbitTopology.Exchange, routingKey, mandatory: true, properties, body, ct);
     }
+
+    /// <summary>AMQP carries a per-message TTL as a string of whole milliseconds; none means the message never expires.</summary>
+    public static string? FormatExpiration(TimeSpan? expiration) =>
+        expiration is { } value
+            ? Math.Max(0L, (long)value.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : null;
 
     private async Task<IChannel> GetChannelAsync(CancellationToken ct)
     {
@@ -75,7 +86,7 @@ public sealed class RabbitPageTaskPublisher(RabbitConnection connection) : IPage
             publisherConfirmationsEnabled: true,
             publisherConfirmationTrackingEnabled: true);
         _channel = await conn.CreateChannelAsync(options, ct);
-        await RabbitTopology.DeclareAsync(_channel, connection.Options, ct);
+        await RabbitTopology.DeclareAsync(_channel, ct);
         return _channel;
     }
 

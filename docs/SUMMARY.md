@@ -14,11 +14,11 @@ Every required item of the brief, plus the optional ones:
   `<base href>`, case, default ports), per-job de-duplication, HTTP timeouts and retries with backoff.
 - **Domain Link Ratio** per page, over distinct outgoing http(s) links; 0 for a page without links.
 - **Event-driven robustness:** idempotent worker (unique keys, `ON CONFLICT`, status-guarded updates, a per-job row
-  lock), delayed retries through a TTL queue, a dead-letter queue for poison messages and exhausted retries,
+  lock), delayed retries through a delay queue (per-message TTL), a dead-letter queue for poison messages and exhausted retries,
   a **transactional outbox**, and a **reaper** for jobs that stop making progress.
 - **UI:** Start Crawl, Job Details (polling, progress bar, collapsible tree with ratios and per-page links, cancel),
   History (paginated); loading and error states throughout.
-- **Quality:** 101 tests – unit tests for normalization, ratio, link extraction and the SSRF policy; integration
+- **Quality:** 146 tests – unit tests for normalization, ratio, link extraction, encoding detection and the SSRF policy; integration
   tests on local HTML fixtures against a real PostgreSQL (Testcontainers) covering the crawl, redelivery, concurrency,
   the outbox and recovery. Structured JSON logs with `JobId` / `CorrelationId`, health endpoints and Docker health
   checks, GitHub Actions CI (build, test, lint, image build).
@@ -35,7 +35,7 @@ Every required item of the brief, plus the optional ones:
   produced them and published afterwards (`FOR UPDATE SKIP LOCKED`, publisher confirms). Nothing can be committed
   without its task, and the API needs no broker: a job created while RabbitMQ is down simply starts when it is back.
 - **No job stays `Running` forever.** A page whose task exhausts its retries is recorded as `Failed` before the
-  message is dead-lettered; a reaper fails any job idle for 10 minutes as the last safety net.
+  message is dead-lettered; a reaper fails any job idle for 10 minutes while the worker was able to consume, as the last safety net.
 - **Hand-written SQL for the worker's writes, EF Core for the rest.** The idempotency lives in the statements, so they
   are explicit; EF Core gives the model, migrations and simple reads.
 - **Raw RabbitMQ.Client over MassTransit**, so the topology, acks, retry and DLQ are visible in a few small classes.

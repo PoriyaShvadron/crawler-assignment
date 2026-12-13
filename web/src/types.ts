@@ -1,5 +1,5 @@
 export type JobStatus = 'Pending' | 'Running' | 'Completed' | 'Failed' | 'Canceled';
-export type PageStatus = 'Queued' | 'Crawled' | 'Failed' | 'Skipped';
+export type PageStatus = 'Queued' | 'Crawled' | 'Failed' | 'Skipped' | 'Canceled';
 
 export interface JobSummary {
   jobId: string;

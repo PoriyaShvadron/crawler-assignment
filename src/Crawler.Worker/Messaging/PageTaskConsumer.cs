@@ -15,11 +15,20 @@ public sealed class ConsumerState : IHealthCheck
         Task.FromResult(IsConsuming ? HealthCheckResult.Healthy() : HealthCheckResult.Unhealthy("Not consuming from the task queue."));
 }
 
+public enum ConsumerHealth
+{
+    Consuming,
+    /// <summary>The connection is down; the client library is restoring it together with the channel and the consumer.</summary>
+    Recovering,
+    /// <summary>The connection is fine but the channel or the subscription is gone: nothing will restore it but us.</summary>
+    Broken
+}
+
 /// <summary>
 /// Consumes <c>crawl.page-tasks</c> with manual acks.
 ///   success                      -> ack
 ///   poison (can never succeed)   -> reject without requeue -> DLQ
-///   any other failure (transient)-> re-publish to the delayed retry queue with x-attempt+1, then ack;
+///   any other failure (transient)-> re-publish to the delay queue with x-attempt+1 and an expiration, then ack;
 ///                                   after MaxAttempts -> record the page as Failed, reject -> DLQ
 /// </summary>
 public sealed class PageTaskConsumer(
@@ -30,7 +39,14 @@ public sealed class PageTaskConsumer(
     ILogger<PageTaskConsumer> logger) : BackgroundService
 {
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan WatchInterval = TimeSpan.FromSeconds(5);
+
+    /// <summary>Consecutive Broken checks before the channel is reopened, so a recovery still in flight is not cut short.</summary>
+    private const int BrokenChecksBeforeRestart = 2;
+
     private IChannel? _channel;
+
+    private sealed record Subscription(IConnection Connection, IChannel Channel, AsyncEventingBasicConsumer Consumer);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -38,10 +54,12 @@ public sealed class PageTaskConsumer(
         {
             try
             {
-                await StartConsumingAsync(stoppingToken);
+                var subscription = await StartConsumingAsync(stoppingToken);
                 state.IsConsuming = true;
                 logger.LogInformation("Consuming {Queue} (prefetch {Prefetch})", RabbitTopology.TaskQueue, connection.Options.Prefetch);
-                await Task.Delay(Timeout.Infinite, stoppingToken);
+
+                await WatchAsync(subscription, stoppingToken);
+                logger.LogWarning("The consumer channel or subscription was closed; reopening in {Delay}", ReconnectDelay);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -49,28 +67,65 @@ public sealed class PageTaskConsumer(
             }
             catch (Exception ex)
             {
-                state.IsConsuming = false;
                 logger.LogWarning(ex, "Could not start consuming; retrying in {Delay}", ReconnectDelay);
-                await Task.Delay(ReconnectDelay, stoppingToken).ContinueWith(_ => { }, CancellationToken.None);
             }
+
+            state.IsConsuming = false;
+            await CloseChannelAsync();
+            await Task.Delay(ReconnectDelay, stoppingToken).ContinueWith(_ => { }, CancellationToken.None);
         }
         state.IsConsuming = false;
     }
 
-    private async Task StartConsumingAsync(CancellationToken ct)
+    /// <summary>
+    /// The client library restores a lost connection by itself, with its channels and consumers. It does not restore a
+    /// channel the broker closed on its own (a channel-level error) or a subscription the broker canceled (the queue
+    /// was deleted). Left alone, the worker would then sit idle and still report healthy.
+    /// </summary>
+    public static ConsumerHealth Assess(bool connectionOpen, bool channelOpen, bool consumerRunning) =>
+        !connectionOpen ? ConsumerHealth.Recovering
+        : channelOpen && consumerRunning ? ConsumerHealth.Consuming
+        : ConsumerHealth.Broken;
+
+    /// <summary>Keeps <see cref="ConsumerState"/> truthful and returns when the subscription has to be rebuilt.</summary>
+    private async Task WatchAsync(Subscription subscription, CancellationToken ct)
+    {
+        var brokenChecks = 0;
+        using var timer = new PeriodicTimer(WatchInterval);
+        while (await timer.WaitForNextTickAsync(ct))
+        {
+            var health = Assess(subscription.Connection.IsOpen, subscription.Channel.IsOpen, subscription.Consumer.IsRunning);
+            state.IsConsuming = health == ConsumerHealth.Consuming;
+
+            brokenChecks = health == ConsumerHealth.Broken ? brokenChecks + 1 : 0;
+            if (brokenChecks >= BrokenChecksBeforeRestart) return;
+        }
+    }
+
+    private async Task<Subscription> StartConsumingAsync(CancellationToken ct)
     {
         var options = connection.Options;
         var conn = await connection.GetAsync(ct);
-        _channel = await conn.CreateChannelAsync(
+        var channel = await conn.CreateChannelAsync(
             new CreateChannelOptions(publisherConfirmationsEnabled: false, publisherConfirmationTrackingEnabled: false,
                 consumerDispatchConcurrency: options.Prefetch), ct);
+        _channel = channel;
 
-        await RabbitTopology.DeclareAsync(_channel, options, ct);
-        await _channel.BasicQosAsync(prefetchSize: 0, prefetchCount: options.Prefetch, global: false, ct);
+        await RabbitTopology.DeclareAsync(channel, ct);
+        await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: options.Prefetch, global: false, ct);
 
-        var consumer = new AsyncEventingBasicConsumer(_channel);
-        consumer.ReceivedAsync += (_, delivery) => OnReceivedAsync(_channel, delivery, ct);
-        await _channel.BasicConsumeAsync(RabbitTopology.TaskQueue, autoAck: false, consumer, ct);
+        var consumer = new AsyncEventingBasicConsumer(channel);
+        consumer.ReceivedAsync += (_, delivery) => OnReceivedAsync(channel, delivery, ct);
+        await channel.BasicConsumeAsync(RabbitTopology.TaskQueue, autoAck: false, consumer, ct);
+        return new Subscription(conn, channel, consumer);
+    }
+
+    private async Task CloseChannelAsync()
+    {
+        if (_channel is null) return;
+        try { await _channel.DisposeAsync(); }
+        catch (Exception ex) { logger.LogDebug(ex, "Closing the old consumer channel failed"); }
+        _channel = null;
     }
 
     private async Task OnReceivedAsync(IChannel channel, BasicDeliverEventArgs delivery, CancellationToken ct)
@@ -201,6 +256,6 @@ public sealed class PageTaskConsumer(
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         await base.StopAsync(cancellationToken);
-        if (_channel is not null) await _channel.DisposeAsync();
+        await CloseChannelAsync();
     }
 }

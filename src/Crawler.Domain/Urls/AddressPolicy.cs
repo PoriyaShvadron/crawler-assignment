@@ -21,11 +21,18 @@ public static class AddressPolicy
         (IPAddress.Parse("198.18.0.0"), 15),     // benchmarking
         (IPAddress.Parse("224.0.0.0"), 4),       // multicast
         (IPAddress.Parse("240.0.0.0"), 4),       // reserved, incl. broadcast
-        (IPAddress.Parse("::"), 128),            // unspecified
-        (IPAddress.Parse("::1"), 128),           // loopback
         (IPAddress.Parse("fc00::"), 7),          // unique local
         (IPAddress.Parse("fe80::"), 10),         // link-local
-        (IPAddress.Parse("ff00::"), 8)           // multicast
+        (IPAddress.Parse("fec0::"), 10),         // site-local (deprecated, still private)
+        (IPAddress.Parse("ff00::"), 8),          // multicast
+
+        // IPv6 forms that carry an IPv4 address inside. A translating gateway forwards them to that IPv4 address,
+        // which can be a private one, so they are refused outright rather than unpacked and re-checked.
+        (IPAddress.Parse("::"), 96),             // IPv4-compatible ::a.b.c.d, incl. unspecified (::) and loopback (::1)
+        (IPAddress.Parse("64:ff9b::"), 96),      // NAT64
+        (IPAddress.Parse("64:ff9b:1::"), 48),    // NAT64, local use
+        (IPAddress.Parse("2002::"), 16),         // 6to4
+        (IPAddress.Parse("2001::"), 32)          // Teredo
     ];
 
     public static bool IsPublic(IPAddress address)

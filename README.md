@@ -7,7 +7,7 @@ shows progress, the resulting page tree with each page's **Domain Link Ratio**, 
   Talks only to PostgreSQL.
 - **Crawl Worker** (`src/Crawler.Worker`) – relays queued tasks to RabbitMQ, consumes them, fetches, parses, persists;
   also fails jobs that stopped making progress.
-- **RabbitMQ** – one task message per page, retry queue, dead-letter queue.
+- **RabbitMQ** – one task message per page, delay queue for retries, dead-letter queue.
 - **PostgreSQL** – jobs, pages, edges, and the transactional outbox.
 - **Web** (`web/`) – React + Vite + TypeScript.
 
@@ -55,7 +55,7 @@ for all three are in `.vscode/`.
 | `POST` | `/api/jobs/{jobId}/cancel` | cancel a Pending / Running job (`409` if finished) |
 
 Errors are RFC 7807 problem details. Creating a job needs only the database: if RabbitMQ is down the job is accepted
-and stays `Pending` until the broker is back.
+and stays `Pending` until the broker is back (the stalled-job reaper stands down while the broker is unreachable).
 
 ## Architecture
 
@@ -73,7 +73,7 @@ flowchart LR
   Q --> Consumer
   Consumer -->|fetch + parse, SSRF-guarded| Site((website))
   Consumer -->|page result, edges, child pages + their tasks, progress| DB
-  Consumer -.transient failure.-> R[[crawl.page-tasks.retry  TTL 10s]] -.-> Q
+  Consumer -.transient failure.-> R[[crawl.page-tasks.delay  10s per message]] -.-> Q
   Consumer -.poison / attempts exhausted.-> DLQ[[crawl.page-tasks.dlq]]
   Reaper -.fails jobs idle for 10 min.-> DB
 ```
@@ -122,7 +122,10 @@ tests/Crawler.Tests         unit tests + integration tests on HTML fixtures and 
 - Depth 0 is the start page. `maxDepth` defaults to 2 (allowed 0–5). `maxPages` defaults to 200 per job; links beyond the
   budget are still stored as edges but not crawled.
 - Only `text/html` / `application/xhtml+xml` responses are parsed. Anything else is recorded as a `Skipped` page.
-  Bodies are read up to 2 MB.
+  Bodies are read up to 2 MB. The text encoding comes from the byte-order mark, then the `Content-Type` charset, then
+  a `<meta charset>` in the first 1024 bytes, then UTF-8; legacy code pages (`windows-1255`, …) are supported.
+- URLs longer than 2000 characters are ignored: such a link is not counted as an outgoing link, and such a start URL
+  is rejected with a `400`. URLs are index keys, and PostgreSQL refuses index entries above about 2.7 KB.
 - HTTP: 10 s timeout per attempt, up to 3 retries with exponential backoff and jitter on 5xx, 408, 429, network errors
   and timeouts; 60 s overall; at most 5 redirects.
 - A page that cannot be fetched is recorded as `Failed` and the job carries on. If the **start** page cannot be crawled
@@ -133,6 +136,8 @@ tests/Crawler.Tests         unit tests + integration tests on HTML fixtures and 
   connects to the address it checked. That covers redirects (every connection goes through it) and DNS rebinding
   (no second lookup between check and connect). A refused page is `Failed` with `Blocked: …` and is not retried.
   The API additionally rejects `localhost` and literal private IPs with a `400`, without DNS.
+  IPv6 forms that carry an IPv4 address inside (NAT64, 6to4, Teredo, IPv4-compatible) are refused outright, because a
+  translating gateway would forward them to that inner address.
   `Crawl:AllowPrivateNetworks=true` turns both off for local development.
 
 ## Event-driven design
@@ -199,9 +204,12 @@ Two levels, deliberately separate:
    *result*, not a messaging failure: the page is stored as `Failed` and the message is acked.
 2. **Message level.** Anything that prevents the handler from finishing – database or broker unavailable, command
    timeout, an unexpected exception – is treated as transient: the message is re-published to
-   `crawl.page-tasks.retry` with `x-attempt + 1` and acked. That queue has a 10 s TTL and dead-letters back to
-   `crawl.page-tasks`, which gives a delayed retry without blocking the consumer. If the retry itself cannot be
-   published, the original is requeued instead of being lost.
+   `crawl.page-tasks.delay` with `x-attempt + 1` and acked. The message carries its own 10 s expiration
+   (`RabbitMq:RetryDelayMs`); when it expires the queue dead-letters it back to `crawl.page-tasks`, which gives a
+   delayed retry without blocking the consumer. The delay is on the message, not the queue, because queue arguments
+   cannot be changed once a queue exists: a delay kept there would make the worker's queue declaration fail after a
+   configuration change. (RabbitMQ expires messages only at the head of a queue, so a lowered delay takes full effect
+   once retries sent with the longer one have drained.) If the retry itself cannot be published, the original is requeued instead of being lost.
 
 ### Dead-letter queue
 
@@ -223,6 +231,12 @@ database itself was unreachable, so the "record the page as Failed" write failed
 worker once a minute and, in one statement, fails every `Pending` / `Running` job whose `last_activity_at` (set on
 creation, on start and on every recorded page) is older than 10 minutes, and marks its remaining `Queued` pages
 `Failed`. The 10 minutes are well above the worst case for one page (60 s HTTP budget + 5 attempts × 10 s retry delay).
+**A broker outage is not a stall.** While the worker cannot consume, no job can progress, so idle time says nothing
+about a job. The reaper therefore acts only after its own worker has been consuming without a break for a full stall
+timeout (`ReapGate`): during an outage it does nothing, and once the broker is back every job
+gets a fresh 10 minutes. The gate is per worker: a worker that just started also waits a full timeout before its own
+reaper acts, while the reapers of other workers carry on. A job that is still idle after that had every chance to move and is failed.
+
 It is safe to run concurrently with live workers: both sides take the job's row lock, the `WHERE` is re-checked after
 the lock, and a page result that arrives after the reap sees a terminal job and is discarded.
 Settings: `Reaper:StallTimeoutMinutes`, `Reaper:CheckIntervalSeconds`.
@@ -264,26 +278,33 @@ outbox_messages (id PK identity, job_id, message_id, payload jsonb, created_at)
   `Attempt` as scope properties, including retry, dead-letter and reaper messages; the correlation id of a crawl is its
   job id and travels in every message.
 - `/health/live` (process is up) and `/health/ready` on both services. Ready means PostgreSQL reachable for the API;
-  PostgreSQL + RabbitMQ reachable and "consumer is attached to the queue" for the worker. Docker uses `/health/ready`
+  PostgreSQL + RabbitMQ reachable and "consumer is attached to the queue" for the worker. The consumer checks its
+  channel and subscription every 5 s: if the broker closed the channel or canceled the subscription (which the client
+  library does not recover from, unlike a lost connection) it reports not ready and reopens them. Docker uses `/health/ready`
   as the container health check (the image has no `curl`, so the app binary probes itself: `dotnet App.dll --probe <url>`).
 
 ## Tests
 
-- **Unit:** URL normalization (relative links, fragments, case, ports, rejected schemes), Domain Link Ratio
-  (zero links, mixed, rounding, `www.`, subdomains), link extraction (duplicates, `<base href>`), SSRF address policy
-  (every blocked range and its neighbours, IPv4-mapped IPv6), API request validation, and the connect guard refusing
-  `127.0.0.1` / `localhost` before a socket is opened.
+- **Unit:** URL normalization (relative links, fragments, case, ports, rejected schemes, length limit), Domain Link
+  Ratio (zero links, mixed, rounding, `www.`, subdomains), link extraction (duplicates, `<base href>`), HTML encoding
+  detection (byte-order mark, header, `<meta charset>`, fallbacks), SSRF address policy (blocked ranges with their
+  neighbours, IPv4-mapped IPv6, IPv6 forms that embed IPv4), API request validation, the connect guard refusing
+  `127.0.0.1` / `localhost` before a socket is opened, the reaper's gate, the consumer's health assessment and the
+  retry expiration format.
 - **Integration** (`tests/Crawler.Tests/Integration`): the real API use case, handler, fetcher, outbox relay and SQL
   against a real PostgreSQL (Testcontainers) with the real migrations. The network is replaced by local HTML fixtures
   (`tests/Crawler.Tests/Fixtures/site`) and RabbitMQ by an in-memory publisher, so the test controls delivery.
   - `CrawlPipelineTests`: tree and ratios, depth limit, page limit, 404 and non-HTML pages, duplicate and concurrent
-    deliveries, cancel, failed start URL, poison task.
+    deliveries, cancel (waiting pages become `Canceled`), failed start URL, poison task, history far past the end.
   - `OutboxTests`: job creation publishes nothing directly, tasks survive a broker outage, concurrent relays.
   - `RecoveryTests`: giving up on a page (child and start page), giving up after the page was already recorded,
     the reaper (only idle active jobs, queued pages abandoned, late tasks dropped, idempotent).
 
 Checked by hand with `docker compose up`: a real crawl, a `localhost` URL (400), a host name resolving to a private
-address (`Blocked`), and a job created while RabbitMQ was stopped (accepted, `Pending`, completed once it was back).
+address (`Blocked`), a job created while RabbitMQ was stopped (accepted, `Pending`, completed once it was back),
+PostgreSQL stopped mid-crawl (tasks wait in the delay queue with their expiration, the job then completes), the task
+queue deleted while the worker runs (not ready, then the queue is redeclared and consuming resumes), and a job
+canceled mid-crawl (no page left `Queued`).
 
 ## Priorities and trade-offs
 
@@ -309,8 +330,19 @@ address (`Blocked`), and a job created while RabbitMQ was stopped (accepted, `Pe
 
 - The worker container trusts only the public CA bundle of its base image. Behind a TLS-intercepting proxy or
   content filter, HTTPS pages fail with an SSL error (recorded on the page / job as the failure reason).
-- Cancel takes effect between pages: requests already in flight finish, and their result is discarded. Tasks of a
-  canceled job still pass through the queue and are dropped by the worker.
+- Cancel takes effect between pages: requests already in flight finish, and their result is discarded. Pages still
+  waiting are marked `Canceled` in the same transaction as the job; their tasks still pass through the queue and are
+  dropped by the worker. `pagesProcessed` keeps counting only pages that were actually processed.
+- **A start URL that redirects to another site is crawled as a single page with ratio 0.** The starting domain is the
+  host of the URL the user entered (as the assignment defines it), while links are resolved against the final URL
+  after redirects. `http://old.example` → `https://new.example/` therefore makes every link on the page external:
+  nothing is followed and the ratio is 0. Only a `www.` difference and `http` → `https` are absorbed. Enter the
+  final URL to crawl such a site.
+- **A page's depth and parent come from the first page that recorded it, not the nearest one.** Pages are processed
+  concurrently, so "first" is whichever parent finished sooner. With the default `maxDepth` of 2 the set of crawled
+  pages is always the same; only the parent a depth-2 page is shown under can differ between runs. With `maxDepth` ≥ 3
+  a page linked from both a slow shallow page and a fast deeper one can be stored one level too deep; if that puts it
+  at `maxDepth` its links are not followed, so pages within the depth limit can be missed.
 - `example.com/a` and `www.example.com/a` count as the same site for the ratio but are distinct pages for de-duplication.
 - A page reached through a redirect is stored under the URL that was requested, not the final one.
 - Trailing-slash variants (`/a` vs `/a/`) are different pages.

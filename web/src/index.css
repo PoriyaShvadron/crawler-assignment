@@ -113,6 +113,7 @@ input.narrow { width: 6rem; }
 .links { list-style: none; margin: 0.2rem 0 0.5rem 1.9rem; padding: 0.4rem 0.7rem; background: var(--bg); border-radius: 4px; font-size: 0.88rem; }
 .links.error { background: #fef2f2; width: auto; }
 .links li { display: flex; gap: 0.5rem; align-items: baseline; padding: 0.1rem 0; overflow-wrap: anywhere; }
+.link-row { font-size: 0.88rem; }
 
 /* History table */
 .table-wrap { padding: 0; overflow-x: auto; }

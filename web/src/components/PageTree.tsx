@@ -1,27 +1,48 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api, errorMessage } from '../api';
 import type { TreeNode } from '../types';
 import { StatusBadge } from './StatusBadge';
 
+/** Every page of the job by URL, so a link can be matched to the page it points to. */
+type PageIndex = Map<string, TreeNode>;
+
 export function PageTree({ jobId, root }: { jobId: string; root: TreeNode }) {
+  const pages = useMemo(() => {
+    const index: PageIndex = new Map();
+    const visit = (node: TreeNode) => {
+      index.set(node.url, node);
+      node.children.forEach(visit);
+    };
+    visit(root);
+    return index;
+  }, [root]);
+
   return (
     <ul className="tree">
-      <PageNode jobId={jobId} node={root} />
+      <PageNode jobId={jobId} node={root} pages={pages} defaultExpanded />
     </ul>
   );
 }
 
-function PageNode({ jobId, node }: { jobId: string; node: TreeNode }) {
-  // Depth 0-1 start expanded; state is kept across tree refetches because nodes are keyed by pageId.
-  const [expanded, setExpanded] = useState(node.depth <= 1);
-  const [showLinks, setShowLinks] = useState(false);
-  const hasChildren = node.children.length > 0;
+interface PageNodeProps {
+  jobId: string;
+  node: TreeNode;
+  pages: PageIndex;
+  defaultExpanded?: boolean;
+  /** Set when this page is shown under a page other than the one that first discovered it. */
+  reference?: boolean;
+}
+
+function PageNode({ jobId, node, pages, defaultExpanded = false, reference = false }: PageNodeProps) {
+  // State is kept across tree refetches because nodes are keyed by pageId.
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const expandable = node.totalLinks > 0 || node.children.length > 0;
 
   return (
     <li>
       <div className="node">
-        {hasChildren ? (
+        {expandable ? (
           <button
             type="button"
             className="toggle"
@@ -48,53 +69,81 @@ function PageNode({ jobId, node }: { jobId: string; node: TreeNode }) {
         ) : (
           node.httpStatus !== null && node.httpStatus >= 400 && <span className="node-error">HTTP {node.httpStatus}</span>
         )}
-        {node.totalLinks > 0 && (
-          <button type="button" className="link-button" onClick={() => setShowLinks((v) => !v)}>
-            {showLinks ? 'hide links' : 'links'}
-          </button>
+        {reference && (
+          <span className="muted" title="This page was first discovered from another page">
+            (also linked elsewhere)
+          </span>
         )}
-        {hasChildren && !expanded && <span className="muted">({node.children.length} hidden)</span>}
+        {expandable && !expanded && node.totalLinks > 0 && <span className="muted">({node.totalLinks} links)</span>}
       </div>
 
-      {showLinks && <PageLinksList jobId={jobId} pageId={node.pageId} />}
-
-      {hasChildren && expanded && (
-        <ul>
-          {node.children.map((child) => (
-            <PageNode key={child.pageId} jobId={jobId} node={child} />
-          ))}
-        </ul>
-      )}
+      {expanded && <PageLinks jobId={jobId} node={node} pages={pages} />}
     </li>
   );
 }
 
-function PageLinksList({ jobId, pageId }: { jobId: string; pageId: string }) {
-  // Mounted only when the toggle is open, so the request is lazy.
+/**
+ * The page's outgoing links, in one list. A link to a page in the tree is shown as that page, with its own
+ * expand toggle; any other link (external, or internal but not crawled) is a plain row.
+ */
+function PageLinks({ jobId, node, pages }: { jobId: string; node: TreeNode; pages: PageIndex }) {
+  // Mounted only when the node is expanded, so the request is lazy.
   const { data, isPending, error } = useQuery({
-    queryKey: ['links', jobId, pageId],
-    queryFn: () => api.getPageLinks(jobId, pageId),
+    queryKey: ['links', jobId, node.pageId],
+    queryFn: () => api.getPageLinks(jobId, node.pageId),
+    enabled: node.totalLinks > 0,
   });
 
-  if (isPending) return <div className="links muted">Loading links...</div>;
-  if (error) return <div className="links error">Could not load links: {errorMessage(error)}</div>;
-  if (data.links.length === 0) return <div className="links muted">No outgoing links.</div>;
+  const childIds = new Set(node.children.map((c) => c.pageId));
+  const childNodes = node.children.map((child) => (
+    <PageNode key={child.pageId} jobId={jobId} node={child} pages={pages} />
+  ));
+
+  if (node.totalLinks > 0 && isPending) return <div className="links muted">Loading links...</div>;
+  if (error || !data) {
+    return (
+      <>
+        {error && <div className="links error">Could not load links: {errorMessage(error)}</div>}
+        {childNodes.length > 0 && <ul>{childNodes}</ul>}
+      </>
+    );
+  }
+
+  // Children not found among the links (should not happen) are still shown, so no page drops out of the tree.
+  const linkedUrls = new Set(data.links.map((l) => l.url));
+  const unlinkedChildren = node.children.filter((c) => !linkedUrls.has(c.url));
 
   return (
-    <ul className="links">
-      <li className="muted">
-        Outgoing links found on this page. Internal links are crawled and appear as child pages below; external
-        links count toward the ratio but are not followed.
-      </li>
-      {data.links.map((link, i) => (
-        <li key={`${i}-${link.url}`}>
-          <span className={`tag ${link.isInternal ? 'tag-internal' : 'tag-external'}`}>
-            {link.isInternal ? 'internal' : 'external'}
-          </span>
-          <a href={link.url} target="_blank" rel="noopener noreferrer">
-            {link.url}
-          </a>
-        </li>
+    <ul>
+      {data.links.map((link, i) => {
+        const page = pages.get(link.url);
+        if (page && page.pageId !== node.pageId) {
+          return (
+            <PageNode
+              key={`${i}-${page.pageId}`}
+              jobId={jobId}
+              node={page}
+              pages={pages}
+              reference={!childIds.has(page.pageId)}
+            />
+          );
+        }
+        return (
+          <li key={`${i}-${link.url}`}>
+            <div className="node link-row">
+              <span className="toggle toggle-empty" />
+              <span className={`tag ${link.isInternal ? 'tag-internal' : 'tag-external'}`}>
+                {link.isInternal ? 'internal' : 'external'}
+              </span>
+              <a className="node-url" href={link.url} target="_blank" rel="noopener noreferrer">
+                {link.url}
+              </a>
+            </div>
+          </li>
+        );
+      })}
+      {unlinkedChildren.map((child) => (
+        <PageNode key={child.pageId} jobId={jobId} node={child} pages={pages} />
       ))}
     </ul>
   );

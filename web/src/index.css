@@ -90,7 +90,10 @@ input.narrow { width: 6rem; }
   color: #374151;
 }
 .badge-running { background: #dbeafe; color: #1e40af; }
-.badge-completed, .badge-crawled, .tag-internal { background: #dcfce7; color: #166534; }
+.badge-completed, .badge-crawled { background: #dcfce7; color: #166534; }
+/* Link tags describe the link, not a status: outlined and neutral, so they never read as a status badge. */
+.tag { background: none; border: 1px solid var(--border); color: var(--muted); font-weight: 500; }
+.tag-internal { border-color: #93c5fd; color: #1e40af; }
 .badge-failed { background: #fee2e2; color: #991b1b; }
 .badge-canceled, .badge-skipped { background: #fef3c7; color: #92400e; }
 
@@ -102,15 +105,57 @@ input.narrow { width: 6rem; }
 .progress-row progress { flex: 1; height: 0.9rem; accent-color: var(--accent); }
 
 /* Page tree */
+/*
+ * A row is its content only, so every sibling (page or plain link) starts at exactly the same x. The expand
+ * toggle sits outside the row, at the end of the connector that leads to it.
+ * With C the x where a row's content starts: its toggle spans C-toggle..C, its children's vertical line runs
+ * through the toggle's centre (C-toggle/2), and its children's content starts one indent right of that line.
+ * Only the variables below are set by hand; every other measure is derived from them.
+ */
+.tree {
+  --tree-toggle: 1.4rem;       /* toggle button size */
+  --tree-indent: 2rem;         /* from a parent's line to its children's content */
+  --tree-row-pad: 0.15rem;     /* vertical padding of a row */
+  --tree-connector-gap: 0.25rem; /* space between a connector's end and the row */
+  --tree-line: 1px solid var(--border);
+}
 .tree, .tree ul { list-style: none; margin: 0; padding: 0; }
-.tree ul { margin-left: 0.6rem; padding-left: 0.9rem; border-left: 1px solid var(--border); }
-.node { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.15rem 0; }
-.toggle { width: 1.4rem; height: 1.4rem; padding: 0; border: none; background: none; line-height: 1; flex: none; }
-.toggle-empty { display: inline-block; }
-.node-url { overflow-wrap: anywhere; }
+.tree > li { padding-left: var(--tree-toggle); }
+.tree ul { margin-left: calc(var(--tree-toggle) / -2); }
+.tree ul > li { position: relative; padding-left: var(--tree-indent); }
+/* L-shaped connector from the parent's line to the middle of the row; a toggle, when there is one, covers its end. */
+.tree ul > li::before {
+  content: ''; position: absolute; left: 0; top: 0;
+  width: calc(var(--tree-indent) - var(--tree-connector-gap));
+  height: calc(var(--tree-row-pad) + var(--tree-toggle) / 2);
+  border-left: var(--tree-line); border-bottom: var(--tree-line);
+}
+/* The vertical line stops at the last child, so whatever follows is visibly outside the group. */
+.tree ul > li:not(:last-child)::after {
+  content: ''; position: absolute; left: 0; top: 0; bottom: 0; border-left: var(--tree-line);
+}
+.node { position: relative; padding: var(--tree-row-pad) 0; }
+.toggle {
+  position: absolute; left: calc(-1 * var(--tree-toggle)); top: var(--tree-row-pad); z-index: 1;
+  width: var(--tree-toggle); height: var(--tree-toggle);
+  padding: 0; border: none; background: var(--card); line-height: 1;
+}
+.toggle:hover:not(:disabled) { background: var(--card); color: var(--accent); }
+/* One line per row: everything keeps its size and only the URL gives way, cut with an ellipsis. */
+.node-body { flex: 1; min-width: 0; display: flex; align-items: center; gap: 0.5rem; white-space: nowrap; }
+.node-body > * { flex: none; }
+.node-body > .url { flex: 0 1 auto; min-width: 3rem; display: flex; align-items: baseline; gap: 0.25rem; }
+.url-text {
+  min-width: 0; padding: 0; border: none; background: none; text-align: left;
+  color: var(--accent); text-decoration: underline;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.url-text:hover:not(:disabled) { background: none; }
+.url-text.url-full { white-space: normal; overflow-wrap: anywhere; }
+.url-open { flex: none; text-decoration: none; font-size: 0.85em; }
 .ratio { font-variant-numeric: tabular-nums; }
 .node-error { font-size: 0.85rem; }
-.links { list-style: none; margin: 0.2rem 0 0.5rem 1.9rem; padding: 0.4rem 0.7rem; background: var(--bg); border-radius: 4px; font-size: 0.88rem; }
+.links { list-style: none; margin: 0.2rem 0 0.5rem; padding: 0.4rem 0.7rem; background: var(--bg); border-radius: 4px; font-size: 0.88rem; }
 .links.error { background: #fef2f2; width: auto; }
 .links li { display: flex; gap: 0.5rem; align-items: baseline; padding: 0.1rem 0; overflow-wrap: anywhere; }
 .link-row { font-size: 0.88rem; }

@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api, errorMessage } from '../api';
-import type { TreeNode } from '../types';
+import type { PageLink, TreeNode } from '../types';
+import { classifyLinks } from './classifyLinks';
 import { StatusBadge } from './StatusBadge';
 
 /**
@@ -11,7 +12,7 @@ import { StatusBadge } from './StatusBadge';
 interface TreeState {
   jobId: string;
   /** Every page of the job by URL, so a link can be matched to the page it points to. */
-  pages: Map<string, TreeNode>;
+  pages: ReadonlyMap<string, TreeNode>;
   isExpanded: (pageId: string) => boolean;
   toggle: (pageId: string) => void;
   /** Opens the page's ancestors, scrolls to the page where it was discovered and highlights it. */
@@ -87,17 +88,40 @@ export function PageTree({ jobId, root }: { jobId: string; root: TreeNode }) {
   );
 }
 
+/**
+ * A URL on one line, cut with an ellipsis when it does not fit. Clicking the text shows it whole (and again
+ * cuts it); the arrow opens it in a new tab.
+ */
+function Url({ url }: { url: string }) {
+  const [full, setFull] = useState(false);
+  return (
+    <span className="url">
+      <button
+        type="button"
+        className={`url-text${full ? ' url-full' : ''}`}
+        title={full ? 'Click to shorten' : url}
+        aria-expanded={full}
+        onClick={() => setFull((v) => !v)}
+      >
+        {url}
+      </button>
+      <a className="url-open" href={url} target="_blank" rel="noopener noreferrer" title="Open in a new tab" aria-label="Open in a new tab">
+        ↗
+      </a>
+    </span>
+  );
+}
+
 /** The page's own line: URL, status, link ratio and error. */
 function PageSummary({ node }: { node: TreeNode }) {
   return (
     <>
-      <a className="node-url" href={node.url} target="_blank" rel="noopener noreferrer">
-        {node.url}
-      </a>
+      <Url url={node.url} />
       <StatusBadge status={node.status} />
       {node.status === 'Crawled' && (
         <span className="ratio" title="Domain Link Ratio: internal links / total links">
-          {(node.domainLinkRatio * 100).toFixed(1)}% ({node.internalLinks}/{node.totalLinks})
+          {/* No percentage for a page without links: 0/0 has no ratio. */}
+          {node.totalLinks > 0 && `${(node.domainLinkRatio * 100).toFixed(1)}% `}({node.internalLinks}/{node.totalLinks})
         </span>
       )}
       {node.error ? (
@@ -128,7 +152,7 @@ function PageNode({ node }: { node: TreeNode }) {
   return (
     <li>
       <div ref={rowRef} className={`node${isHighlighted ? ' node-highlight' : ''}`}>
-        {expandable ? (
+        {expandable && (
           <button
             type="button"
             className="toggle"
@@ -138,11 +162,11 @@ function PageNode({ node }: { node: TreeNode }) {
           >
             {expanded ? '▾' : '▸'}
           </button>
-        ) : (
-          <span className="toggle toggle-empty" />
         )}
-        <PageSummary node={node} />
-        {expandable && !expanded && node.totalLinks > 0 && <span className="muted">({node.totalLinks} links)</span>}
+        <span className="node-body">
+          <PageSummary node={node} />
+          {expandable && !expanded && node.totalLinks > 0 && <span className="muted">({node.totalLinks} links)</span>}
+        </span>
       </div>
 
       {expanded && <PageLinks node={node} />}
@@ -156,16 +180,17 @@ function PageReference({ node }: { node: TreeNode }) {
   return (
     <li>
       <div className="node">
-        <span className="toggle toggle-empty" />
-        <PageSummary node={node} />
-        <button
-          type="button"
-          className="link-button"
-          title="This page was first discovered from another page"
-          onClick={() => jumpTo(node.pageId)}
-        >
-          ↪ show in tree
-        </button>
+        <span className="node-body">
+          <PageSummary node={node} />
+          <button
+            type="button"
+            className="link-button"
+            title="This page was first discovered from another page"
+            onClick={() => jumpTo(node.pageId)}
+          >
+            ↪ show in tree
+          </button>
+        </span>
       </div>
     </li>
   );
@@ -197,41 +222,34 @@ function PageLinks({ node }: { node: TreeNode }) {
     );
   }
 
-  const childIds = new Set(node.children.map((c) => c.pageId));
-  // A child is rendered as a full node once, so it has one place in the tree; a repeat of its link is a reference.
-  const placed = new Set<string>();
-  // Children not found among the links (should not happen) are still shown, so no page drops out of the tree.
-  const linkedUrls = new Set(data.links.map((l) => l.url));
-  const unlinkedChildren = node.children.filter((c) => !linkedUrls.has(c.url));
-
   return (
     <ul>
-      {data.links.map((link, i) => {
-        const page = pages.get(link.url);
-        if (page && page.pageId !== node.pageId) {
-          if (childIds.has(page.pageId) && !placed.has(page.pageId)) {
-            placed.add(page.pageId);
-            return <PageNode key={`${i}-${page.pageId}`} node={page} />;
-          }
-          return <PageReference key={`${i}-${page.pageId}`} node={page} />;
+      {classifyLinks(node, data.links, pages).map((row) => {
+        switch (row.kind) {
+          case 'child':
+            return <PageNode key={row.key} node={row.node} />;
+          case 'reference':
+            return <PageReference key={row.key} node={row.node} />;
+          case 'link':
+            return <LinkRowItem key={row.key} link={row.link} self={row.self} />;
         }
-        return (
-          <li key={`${i}-${link.url}`}>
-            <div className="node link-row">
-              <span className="toggle toggle-empty" />
-              <span className={`tag ${link.isInternal ? 'tag-internal' : 'tag-external'}`}>
-                {link.isInternal ? 'internal' : 'external'}
-              </span>
-              <a className="node-url" href={link.url} target="_blank" rel="noopener noreferrer">
-                {link.url}
-              </a>
-            </div>
-          </li>
-        );
       })}
-      {unlinkedChildren.map((child) => (
-        <PageNode key={child.pageId} node={child} />
-      ))}
     </ul>
+  );
+}
+
+/** A link that is not a crawled page (or is the page itself): tag and URL. */
+function LinkRowItem({ link, self }: { link: PageLink; self: boolean }) {
+  return (
+    <li>
+      <div className="node link-row">
+        <span className="node-body">
+          <span className={`tag ${link.isInternal ? 'tag-internal' : 'tag-external'}`}>
+            {self ? 'this page' : link.isInternal ? 'internal' : 'external'}
+          </span>
+          <Url url={link.url} />
+        </span>
+      </div>
+    </li>
   );
 }

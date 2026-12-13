@@ -137,7 +137,7 @@ export function JobDetails() {
       )}
       {root ? (
         <div className="card">
-          <PageTree jobId={job.jobId} root={root} />
+          <PageTree key={job.jobId} jobId={job.jobId} root={root} />
         </div>
       ) : treeQuery.error ? null : treeQuery.isPending || treeQuery.isFetching ? (
         <p className="muted">Loading page tree...</p>

@@ -18,9 +18,10 @@ Every required item of the brief, plus the optional ones:
   a **transactional outbox**, and a **reaper** for jobs that stop making progress.
 - **UI:** Start Crawl, Job Details (polling, progress bar, collapsible tree with ratios and per-page links, cancel),
   History (paginated); loading and error states throughout.
-- **Quality:** 146 tests – unit tests for normalization, ratio, link extraction, encoding detection and the SSRF policy; integration
+- **Quality:** 157 tests – unit tests for normalization, ratio, link extraction, encoding detection and the SSRF policy; integration
   tests on local HTML fixtures against a real PostgreSQL (Testcontainers) covering the crawl, redelivery, concurrency,
-  the outbox and recovery. Structured JSON logs with `JobId` / `CorrelationId`, health endpoints and Docker health
+  the outbox and recovery, and against a real RabbitMQ covering retry through the delay queue, dead-lettering and
+  consumer recovery. Structured JSON logs with `JobId` / `CorrelationId`, health endpoints and Docker health
   checks, GitHub Actions CI (build, test, lint, image build).
 - **Security:** an SSRF guard, since the service fetches arbitrary user-supplied URLs.
 

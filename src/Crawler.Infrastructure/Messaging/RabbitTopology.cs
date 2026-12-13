@@ -22,6 +22,9 @@ public sealed class RabbitOptions
     public int MaxAttempts { get; set; } = 5;
 
     public ushort Prefetch { get; set; } = 8;
+
+    /// <summary>How often the consumer checks that its channel and subscription are still alive.</summary>
+    public int ConsumerCheckIntervalMs { get; set; } = 5_000;
 }
 
 /// <summary>

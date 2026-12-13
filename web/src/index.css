@@ -114,6 +114,8 @@ input.narrow { width: 6rem; }
 .links.error { background: #fef2f2; width: auto; }
 .links li { display: flex; gap: 0.5rem; align-items: baseline; padding: 0.1rem 0; overflow-wrap: anywhere; }
 .link-row { font-size: 0.88rem; }
+.node .link-button { font-size: 0.85rem; }
+.node-highlight { background: #fef9c3; border-radius: 4px; transition: background 0.3s; }
 
 /* History table */
 .table-wrap { padding: 0; overflow-x: auto; }

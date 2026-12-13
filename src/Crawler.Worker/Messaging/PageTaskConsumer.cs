@@ -25,6 +25,22 @@ public enum ConsumerHealth
 }
 
 /// <summary>
+/// Turns a series of health checks into two decisions: is the worker consuming right now, and must the subscription
+/// be rebuilt. A rebuild needs several Broken checks in a row, so a recovery still in flight is not cut short.
+/// </summary>
+public sealed class ConsumerWatch(int brokenChecksBeforeRestart = ConsumerWatch.DefaultBrokenChecksBeforeRestart)
+{
+    public const int DefaultBrokenChecksBeforeRestart = 2;
+    private int _brokenChecks;
+
+    public (bool IsConsuming, bool Restart) Observe(ConsumerHealth health)
+    {
+        _brokenChecks = health == ConsumerHealth.Broken ? _brokenChecks + 1 : 0;
+        return (health == ConsumerHealth.Consuming, _brokenChecks >= brokenChecksBeforeRestart);
+    }
+}
+
+/// <summary>
 /// Consumes <c>crawl.page-tasks</c> with manual acks.
 ///   success                      -> ack
 ///   poison (can never succeed)   -> reject without requeue -> DLQ
@@ -39,11 +55,6 @@ public sealed class PageTaskConsumer(
     ILogger<PageTaskConsumer> logger) : BackgroundService
 {
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan WatchInterval = TimeSpan.FromSeconds(5);
-
-    /// <summary>Consecutive Broken checks before the channel is reopened, so a recovery still in flight is not cut short.</summary>
-    private const int BrokenChecksBeforeRestart = 2;
-
     private IChannel? _channel;
 
     private sealed record Subscription(IConnection Connection, IChannel Channel, AsyncEventingBasicConsumer Consumer);
@@ -90,15 +101,13 @@ public sealed class PageTaskConsumer(
     /// <summary>Keeps <see cref="ConsumerState"/> truthful and returns when the subscription has to be rebuilt.</summary>
     private async Task WatchAsync(Subscription subscription, CancellationToken ct)
     {
-        var brokenChecks = 0;
-        using var timer = new PeriodicTimer(WatchInterval);
+        var watch = new ConsumerWatch();
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(connection.Options.ConsumerCheckIntervalMs));
         while (await timer.WaitForNextTickAsync(ct))
         {
             var health = Assess(subscription.Connection.IsOpen, subscription.Channel.IsOpen, subscription.Consumer.IsRunning);
-            state.IsConsuming = health == ConsumerHealth.Consuming;
-
-            brokenChecks = health == ConsumerHealth.Broken ? brokenChecks + 1 : 0;
-            if (brokenChecks >= BrokenChecksBeforeRestart) return;
+            (state.IsConsuming, var restart) = watch.Observe(health);
+            if (restart) return;
         }
     }
 

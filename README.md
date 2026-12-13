@@ -289,13 +289,18 @@ outbox_messages (id PK identity, job_id, message_id, payload jsonb, created_at)
   Ratio (zero links, mixed, rounding, `www.`, subdomains), link extraction (duplicates, `<base href>`), HTML encoding
   detection (byte-order mark, header, `<meta charset>`, fallbacks), SSRF address policy (blocked ranges with their
   neighbours, IPv4-mapped IPv6, IPv6 forms that embed IPv4), API request validation, the connect guard refusing
-  `127.0.0.1` / `localhost` before a socket is opened, the reaper's gate, the consumer's health assessment and the
-  retry expiration format.
+  `127.0.0.1` / `localhost` before a socket is opened, the reaper's gate, the consumer's health assessment and
+  restart decision, the retry expiration format, and the fetcher decoding a `windows-1255` page.
 - **Integration** (`tests/Crawler.Tests/Integration`): the real API use case, handler, fetcher, outbox relay and SQL
   against a real PostgreSQL (Testcontainers) with the real migrations. The network is replaced by local HTML fixtures
   (`tests/Crawler.Tests/Fixtures/site`) and RabbitMQ by an in-memory publisher, so the test controls delivery.
   - `CrawlPipelineTests`: tree and ratios, depth limit, page limit, 404 and non-HTML pages, duplicate and concurrent
     deliveries, cancel (waiting pages become `Canceled`), failed start URL, poison task, history far past the end.
+  - `RabbitMessagingTests`: the real consumer and publisher against a real RabbitMQ (Testcontainers). An ordinary
+    task never expires; a retry waits in the delay queue for its own expiration and returns to the task queue;
+    changing the delay does not conflict with the existing queues; a poison message is dead-lettered without
+    retries; a transient failure is retried and dead-lettered after the last attempt; a deleted queue is noticed,
+    reported as not ready, redeclared and consumed again.
   - `OutboxTests`: job creation publishes nothing directly, tasks survive a broker outage, concurrent relays.
   - `RecoveryTests`: giving up on a page (child and start page), giving up after the page was already recorded,
     the reaper (only idle active jobs, queued pages abandoned, late tasks dropped, idempotent).

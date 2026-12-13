@@ -1,7 +1,15 @@
 # Plan: Job-based Web Crawler (home assignment, 4 hours)
 
-> This is the plan written before implementation. The implementation deviated in small ways
-> (for example, `edges` has no `to_page_id` column); the README describes the system as built.
+> This is the plan written before implementation, kept as a record of the original decisions.
+> **The [README](../README.md) describes the system as built.** Where the two differ, the README is right:
+>
+> - `edges` has no `to_page_id` column.
+> - **Transactional outbox instead of "commit, then publish".** Tasks are written to `outbox_messages` in the same
+>   transaction as the job / page result and published by a relay in the worker. This replaces the recovery in
+>   step 2 of the worker flow (re-publishing queued children on redelivery) and the "publish failure → job `Failed`
+>   + 503" path at job creation. The API no longer talks to RabbitMQ at all.
+> - Items listed under "cut" below that were implemented afterwards: the outbox, a reaper for stalled jobs
+>   (plus recording dead-lettered pages as `Failed`), SSRF protection, and container health checks.
 
 ## Context
 

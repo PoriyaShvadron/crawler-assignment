@@ -1,155 +1,158 @@
-# תוכנית: Web Crawler מבוסס Jobs (מטלת בית, 4 שעות)
+# Plan: Job-based Web Crawler (home assignment, 4 hours)
+
+> This is the plan written before implementation. The implementation deviated in small ways
+> (for example, `edges` has no `to_page_id` column); the README describes the system as built.
 
 ## Context
 
-מטלת בית ל־Senior Software Engineer: מערכת crawl אסינכרונית עם API, Worker, RabbitMQ, SQL ו־React.
-התקציב 4 שעות, ולכן התוכנית בנויה כך: **שלב יסוד קצר וסדרתי שמקפיא חוזים**, ואחריו **4 מסלולים בתיקיות נפרדות** שאפשר להריץ במקביל (כמה סשנים / אתה ואני) בלי התנגשויות.
-סדר העדיפויות נגזר מהרובריקה: נכונות (30%) + ארכיטקטורה (25%) + robustness של ההודעות (15%) + SQL (15%) קודמים לעיצוב UI.
+Home assignment for a Senior Software Engineer role: an asynchronous crawl system with an API, a Worker, RabbitMQ, SQL and React.
+The budget is 4 hours, so the plan is: **a short, sequential foundation phase that freezes the contracts**, followed by **4 tracks in separate folders** that can run in parallel (several sessions / two people) without conflicts.
+Priorities follow the rubric: correctness (30%) + architecture (25%) + messaging robustness (15%) + SQL (15%) come before UI polish.
 
-**סביבה שנבדקה:** .NET SDK 9.0.301 בלבד (אין 8), Docker 29, Compose v5, Node 22, git.
-- הפרויקטים יכוונו ל־`net8.0` (דרישת המטלה). ה־SDK 9 בונה net8; להרצת טסטים מקומית נוסיף `<RollForward>Major</RollForward>` ב־`Directory.Build.props`. ב־Docker משתמשים ב־images של 8.0.
-- סיכון: סינון רשת (NetFree) עלול לחסום NuGet / Docker Hub / npm. נבדק בדקות הראשונות של שלב 0 (`dotnet restore`, `docker pull postgres:16-alpine`, `npm create vite`).
+**Environment checked:** .NET SDK 9.0.301 only (no 8), Docker 29, Compose v5, Node 22, git.
+- Projects target `net8.0` (assignment requirement). SDK 9 builds net8; to run tests locally add `<RollForward>Major</RollForward>` in `Directory.Build.props`. Docker uses the 8.0 images.
+- Risk: network filtering may block NuGet / Docker Hub / npm. Checked in the first minutes of phase 0 (`dotnet restore`, `docker pull postgres:16-alpine`, `npm create vite`).
 
-**מיקום:** `C:\Users\Poriya Shvadron\crawler-assignment` (ריפו git חדש).
+**Location:** `crawler-assignment` (new git repo).
 
-## החלטות מפתח
+## Key decisions
 
-| נושא | החלטה | למה |
+| Topic | Decision | Why |
 |---|---|---|
-| Broker | RabbitMQ עם `RabbitMQ.Client` 7 ישיר (בלי MassTransit) | שליטה מפורשת ב־topology/retry/DLQ, קל להסביר בראיון |
-| DB | PostgreSQL 16, EF Core 8 (מיפוי + migrations) ו־raw SQL ל־upserts | `ON CONFLICT DO NOTHING` הוא לב ה־idempotency |
-| גרעיניות הודעה | **הודעה אחת לכל דף** (`CrawlPageTask`), לא לכל job | מדגים event-driven אמיתי, מקביליות, retry ברמת דף |
-| Persistence | Worker כותב, API קורא; שניהם דרך `Crawler.Infrastructure` | פשוט, בלי שכבת events חזרה ל־API |
-| מה נסרק | רק קישורים פנימיים (אותו host, התעלמות מ־`www.`); חיצוניים נשמרים כ־edges ונספרים ב־ratio | הנחה מתועדת ב־README |
-| Ratio | על קישורי http(s) ייחודיים אחרי נרמול; 0 קישורים → 0 | מתועד |
-| Frontend | Vite + React + TS, react-router, TanStack Query (polling) | מינימום קוד למצבי loading/error |
-| Logs | JSON console מובנה + scopes (`JobId`, `PageId`, `CorrelationId`) | בלי תלות נוספת |
+| Broker | RabbitMQ with raw `RabbitMQ.Client` 7 (no MassTransit) | Explicit control over topology / retry / DLQ, easy to explain |
+| DB | PostgreSQL 16, EF Core 8 (mapping + migrations) and raw SQL for upserts | `ON CONFLICT DO NOTHING` is the heart of idempotency |
+| Message granularity | **One message per page** (`CrawlPageTask`), not per job | Real event-driven design, parallelism, per-page retry |
+| Persistence | Worker writes, API reads; both through `Crawler.Infrastructure` | Simple, no event layer back to the API |
+| What is crawled | Internal links only (same host, ignoring `www.`); external links are stored as edges and counted in the ratio | Assumption documented in the README |
+| Ratio | Over distinct http(s) links after normalization; 0 links → 0 | Documented |
+| Frontend | Vite + React + TS, react-router, TanStack Query (polling) | Minimal code for loading / error states |
+| Logs | Built-in JSON console + scopes (`JobId`, `PageId`, `CorrelationId`) | No extra dependency |
 
-## מבנה הריפו
+## Repository layout
 
 ```
 crawler-assignment/
   Crawler.sln  Directory.Build.props  docker-compose.yml  README.md
   .github/workflows/ci.yml
   src/
-    Crawler.Domain/          # ללא תלויות: entities, enums, UrlNormalizer, DomainLinkRatio
-    Crawler.Infrastructure/  # EF DbContext+migrations, CrawlStore (SQL), RabbitMQ topology/publisher, CrawlPageTask
+    Crawler.Domain/          # no dependencies: entities, enums, UrlNormalizer, DomainLinkRatio
+    Crawler.Infrastructure/  # EF DbContext + migrations, CrawlStore (SQL), RabbitMQ topology/publisher, CrawlPageTask
     Crawler.Api/             # Minimal API: jobs endpoints, health, Dockerfile
     Crawler.Worker/          # consumer, PageFetcher, HtmlLinkExtractor, PageTaskHandler, health, Dockerfile
   tests/Crawler.Tests/       # xUnit: unit + integration (Testcontainers + HTML fixtures)
-  web/                       # React app + Dockerfile (nginx, proxy ל־/api)
+  web/                       # React app + Dockerfile (nginx, proxy to /api)
 ```
 
-## מודל SQL
+## SQL model
 
 ```sql
 jobs(id uuid PK, input_url text, start_host text, max_depth int, max_pages int,
      status text, failure_reason text NULL,
      created_at, started_at NULL, completed_at NULL,
-     pages_total int, pages_processed int)          -- מונים מנורמלים להיסטוריה/progress
-  INDEX (created_at DESC, id)                        -- היסטוריה
+     pages_total int, pages_processed int)          -- denormalized counters for history / progress
+  INDEX (created_at DESC, id)                        -- history
 
 pages(id uuid PK, job_id FK, url text, normalized_url text, depth int,
-      parent_page_id uuid NULL,                      -- המגלה הראשון => עץ אמיתי
+      parent_page_id uuid NULL,                      -- first discoverer => a real tree
       status text,  -- Queued | Crawled | Failed | Skipped(non-HTML)
       http_status int NULL, error text NULL,
       total_links int, internal_links int, domain_link_ratio numeric(5,4), crawled_at NULL)
-  UNIQUE (job_id, normalized_url)                    -- dedup בתוך job
+  UNIQUE (job_id, normalized_url)                    -- de-dup within a job
 
 edges(job_id, from_page_id FK, target_url text, is_internal bool, to_page_id uuid NULL)
-  PK (from_page_id, target_url)                      -- כל הקישורים היוצאים, גרף מלא
+  PK (from_page_id, target_url)                      -- all outgoing links, full graph
   INDEX (job_id)
 ```
-- העץ ל־UI נבנה מ־`pages.parent_page_id` (שאילתה אחת לפי `job_id`, עד 200 שורות, הרכבה בזיכרון). `edges` מחזיק את הגרף המלא + רשימת outgoing links לכל דף.
-- היסטוריה: offset paging (`page`,`pageSize`) ממוין `created_at DESC`; keyset מתועד כשיפור.
+- The UI tree is built from `pages.parent_page_id` (one query by `job_id`, up to 200 rows, assembled in memory). `edges` holds the full graph and each page's outgoing links.
+- History: offset paging (`page`, `pageSize`) ordered by `created_at DESC`; keyset paging documented as an improvement.
 
-## חוזים קפואים (נקבעים בשלב 0)
+## Frozen contracts (set in phase 0)
 
-**הודעה** (JSON, persistent, `message_id` = `pageId`, header `x-attempt`):
+**Message** (JSON, persistent, `message_id` = `pageId`, header `x-attempt`):
 ```json
 { "schemaVersion": 1, "jobId": "guid", "pageId": "guid", "url": "https://...", "depth": 0, "correlationId": "guid" }
 ```
 
-**RabbitMQ topology** (מוכרז ב־`Infrastructure/Messaging/RabbitTopology.cs`, ע"י API וגם Worker):
-- exchange `crawl` (direct) → queue `crawl.page-tasks` (durable, DLX=`crawl.dlx`)
-- queue `crawl.page-tasks.retry` (TTL 10s, dead-letter חזרה ל־`crawl`) — השהיית retry
+**RabbitMQ topology** (declared in `Infrastructure/Messaging/RabbitTopology.cs`, by both API and Worker):
+- exchange `crawl` (direct) → queue `crawl.page-tasks` (durable, DLX = `crawl.dlx`)
+- queue `crawl.page-tasks.retry` (TTL 10s, dead-letters back to `crawl`) — retry delay
 - exchange `crawl.dlx` → queue `crawl.page-tasks.dlq`
 
 **REST API:**
-- `POST /api/jobs` `{url, maxDepth?=2}` → `202 {jobId}` (ולידציה: http/https מוחלט, depth 0..5)
+- `POST /api/jobs` `{url, maxDepth?=2}` → `202 {jobId}` (validation: absolute http/https, depth 0..5)
 - `GET /api/jobs/{id}` → status, timestamps, failureReason, `pagesTotal`, `pagesProcessed`
 - `GET /api/jobs/{id}/tree` → `{ root: { pageId,url,depth,status,domainLinkRatio,totalLinks,internalLinks,children[] } }`
 - `GET /api/jobs/{id}/pages/{pageId}/links` → outgoing links (lazy)
 - `GET /api/jobs?page=1&pageSize=20` → `{ items[], total }`
-- `POST /api/jobs/{id}/cancel` → 202 / 409 אם סופי
-- `GET /health/live`, `GET /health/ready` (DB + RabbitMQ) — ב־API וב־Worker
+- `POST /api/jobs/{id}/cancel` → 202 / 409 if already finished
+- `GET /health/live`, `GET /health/ready` (DB + RabbitMQ) — on both API and Worker
 
-## אלגוריתם ה־Worker (הלב של המטלה)
+## Worker algorithm (the core of the assignment)
 
 `PageTaskHandler.Handle(CrawlPageTask)`:
-1. טען job + page. job סופי (Canceled/Failed/Completed) → ack ויציאה. `Pending` → `Running` (`UPDATE ... WHERE status='Pending'`).
-2. **page כבר לא `Queued`** (redelivery) → פרסם מחדש tasks לילדים שעדיין `Queued` (שחזור אחרי קריסה בין commit ל־publish) → ack.
-3. Fetch מחוץ לטרנזקציה: `HttpClient` + `Microsoft.Extensions.Http.Resilience` (timeout 10s לניסיון, 3 retries אקספוננציאליים על 5xx/408/429/שגיאות רשת), הגבלת גודל 2MB, `Content-Type: text/html` בלבד (אחרת `Skipped`).
-4. Parse (AngleSharp): `a[href]`, כיבוד `<base href>`, נרמול, סינון schemes, dedup → links + ratio.
-5. **טרנזקציה אחת**, `SELECT job FOR UPDATE`:
-   - `UPDATE pages SET status=..., metrics WHERE id=@id AND status='Queued'` — אם 0 שורות, מישהו אחר סיים: rollback ו־ack.
+1. Load job + page. Terminal job (Canceled / Failed / Completed) → ack and return. `Pending` → `Running` (`UPDATE ... WHERE status='Pending'`).
+2. **Page is no longer `Queued`** (redelivery) → re-publish tasks for children that are still `Queued` (recovery after a crash between commit and publish) → ack.
+3. Fetch outside the transaction: `HttpClient` + `Microsoft.Extensions.Http.Resilience` (10s timeout per attempt, 3 exponential retries on 5xx / 408 / 429 / network errors), 2MB size cap, `Content-Type: text/html` only (otherwise `Skipped`).
+4. Parse (AngleSharp): `a[href]`, honour `<base href>`, normalize, filter schemes, de-dup → links + ratio.
+5. **One transaction**, `SELECT job FOR UPDATE`:
+   - `UPDATE pages SET status=..., metrics WHERE id=@id AND status='Queued'` — 0 rows means someone else finished it: rollback and ack.
    - `INSERT edges ... ON CONFLICT DO NOTHING`
-   - אם `depth < max_depth`: `INSERT pages (ילדים פנימיים) ... ON CONFLICT (job_id, normalized_url) DO NOTHING RETURNING`, מוגבל ל־`max_pages - pages_total`
-   - עדכון `pages_total`, `pages_processed`; אם שווים → `Completed`. כשל בדף השורש → job `Failed` עם סיבה.
-6. אחרי commit: publish ילדים חדשים עם publisher confirms → ack.
+   - if `depth < max_depth`: `INSERT pages (internal children) ... ON CONFLICT (job_id, normalized_url) DO NOTHING RETURNING`, limited to `max_pages - pages_total`
+   - update `pages_total`, `pages_processed`; when equal → `Completed`. Failure of the root page → job `Failed` with a reason.
+6. After commit: publish the new children with publisher confirms → ack.
 
-**Idempotency:** unique keys + `ON CONFLICT DO NOTHING` + מעבר סטטוס מותנה (`WHERE status='Queued'`) ששומר על המונים. מסירה כפולה, גם במקביל, לא יוצרת שורות כפולות ולא סופרת פעמיים.
+**Idempotency:** unique keys + `ON CONFLICT DO NOTHING` + a guarded status transition (`WHERE status='Queued'`) that protects the counters. Duplicate delivery, even concurrent, creates no duplicate rows and does not count twice.
 
-**Retry / DLQ ברמת ההודעה:**
-- כשל fetch של דף (אחרי retries של HTTP) = תוצאה עסקית: page `Failed`, ack. לא retry להודעה.
-- Transient (DB/broker לא זמין, timeout של SQL) → republish ל־retry queue עם `x-attempt+1`; אחרי 5 ניסיונות → DLQ.
-- Poison (JSON לא תקין, `schemaVersion` לא מוכר, job/page לא קיימים) → `nack(requeue:false)` ישר ל־DLQ.
+**Retry / DLQ at the message level:**
+- A page fetch failure (after the HTTP retries) is a business outcome: page `Failed`, ack. No message retry.
+- Transient (DB / broker unavailable, SQL timeout) → re-publish to the retry queue with `x-attempt+1`; after 5 attempts → DLQ.
+- Poison (invalid JSON, unknown `schemaVersion`, job / page does not exist) → `nack(requeue:false)` straight to the DLQ.
 - `prefetch=8`, manual ack.
 
-**API – יצירת job:** טרנזקציה: job + root page (`Queued`, depth 0), ואז publish. כשל publish → job `Failed` + 503 (outbox מתועד כצעד הבא).
+**API – creating a job:** transaction: job + root page (`Queued`, depth 0), then publish. Publish failure → job `Failed` + 503 (outbox documented as the next step).
 
-## לוח זמנים ומסלולים מקבילים
+## Schedule and parallel tracks
 
-### שלב 0 — יסוד (0:00–0:30, סדרתי, סשן אחד)
-1. `git init`, solution, 5 פרויקטים, `Directory.Build.props`, בדיקת רשת (NuGet/Docker/npm).
-2. `Crawler.Domain`: entities, enums, חתימות `UrlNormalizer.TryNormalize(baseUri, href, out string)` ו־`DomainLinkRatio.Calculate(links, startHost)`.
-3. `Crawler.Infrastructure`: `CrawlerDbContext` + migration ראשון, `CrawlPageTask`, `RabbitTopology`, `IPageTaskPublisher`, `AddCrawlerInfrastructure()`.
-4. `docker-compose.yml` עם postgres + rabbitmq (management) + healthchecks.
-5. commit `foundation` — מכאן החוזים קפואים; שינוי חוזה = הודעה לכל המסלולים.
+### Phase 0 — foundation (0:00–0:30, sequential, one session)
+1. `git init`, solution, 5 projects, `Directory.Build.props`, network check (NuGet / Docker / npm).
+2. `Crawler.Domain`: entities, enums, signatures of `UrlNormalizer.TryNormalize(baseUri, href, out string)` and `DomainLinkRatio.Calculate(links, startHost)`.
+3. `Crawler.Infrastructure`: `CrawlerDbContext` + first migration, `CrawlPageTask`, `RabbitTopology`, `IPageTaskPublisher`, `AddCrawlerInfrastructure()`.
+4. `docker-compose.yml` with postgres + rabbitmq (management) + healthchecks.
+5. Commit `foundation` — contracts are frozen from here; a contract change is announced to all tracks.
 
-### שלב 1 — מסלולים מקבילים (0:30–2:45)
-כל מסלול נוגע רק בתיקייה שלו. מומלץ `git worktree` לכל מסלול (ענפים `track/a..d`), או עבודה באותו עץ עם commits לפי תיקייה.
+### Phase 1 — parallel tracks (0:30–2:45)
+Each track touches only its own folder. A `git worktree` per track is recommended (branches `track/a..d`), or work in one tree with per-folder commits.
 
-| מסלול | תיקייה | תוכן | Done כאשר |
+| Track | Folder | Content | Done when |
 |---|---|---|---|
-| **A – API** | `src/Crawler.Api` | endpoints, ולידציה, `JobQueries` (עץ, היסטוריה), publish, ProblemDetails, health, CORS, migrate on startup, Dockerfile | `POST` יוצר job ורואים הודעה בתור; `GET` מחזירים נתונים |
-| **B – Worker** (קריטי) | `src/Crawler.Worker` + `Infrastructure/Persistence/CrawlStore.cs` | consumer + retry/DLQ, `PageFetcher`, `HtmlLinkExtractor`, `PageTaskHandler`, health, Dockerfile | job על אתר אמיתי מגיע ל־`Completed` |
-| **C – Frontend** | `web/` | 3 מסכים, `api.ts`, polling כל 1.5s עד סטטוס סופי, progress bar, tree מתקפל עם ratio, מצבי loading/error, cancel, Dockerfile+nginx | עובד מול API (או מול mock לפי החוזה עד ש־A מוכן) |
-| **D – Domain + Tests + CI** | `src/Crawler.Domain`, `tests/`, `.github/` | מימוש `UrlNormalizer` + `DomainLinkRatio`, unit tests, integration test, `ci.yml` (build+test, npm build) | `dotnet test` ירוק |
+| **A – API** | `src/Crawler.Api` | endpoints, validation, `JobQueries` (tree, history), publish, ProblemDetails, health, CORS, migrate on startup, Dockerfile | `POST` creates a job and a message appears in the queue; `GET`s return data |
+| **B – Worker** (critical) | `src/Crawler.Worker` + `Infrastructure/Persistence/CrawlStore.cs` | consumer + retry / DLQ, `PageFetcher`, `HtmlLinkExtractor`, `PageTaskHandler`, health, Dockerfile | a job on a real site reaches `Completed` |
+| **C – Frontend** | `web/` | 3 screens, `api.ts`, polling every 1.5s until a terminal status, progress bar, collapsible tree with ratio, loading / error states, cancel, Dockerfile + nginx | works against the API (or a mock of the contract until A is ready) |
+| **D – Domain + Tests + CI** | `src/Crawler.Domain`, `tests/`, `.github/` | implement `UrlNormalizer` + `DomainLinkRatio`, unit tests, integration test, `ci.yml` (build + test, npm build) | `dotnet test` is green |
 
-הצעת חלוקה: אני על **B** (הכי מסוכן), סשן שני על **A+D**, שלישי/אתה על **C**. מסלול D צריך לסיים את `UrlNormalizer` בתוך ~30 דקות כי B תלוי בו.
+Suggested split: one session on **B** (highest risk), a second on **A+D**, a third on **C**. Track D should finish `UrlNormalizer` within ~30 minutes because B depends on it.
 
-**בדיקות (D):**
-- `UrlNormalizer`: יחסי (`../a`, `/a`, `?q=`), fragment נזרק, `#` בלבד, lowercase ל־scheme/host, פורט ברירת מחדל, path ריק → `/`, דחיית `mailto:`/`tel:`/`javascript:`, href פגום.
-- `DomainLinkRatio`: אפס קישורים → 0, מעורב, הכל פנימי, `www.`, subdomain נחשב חיצוני.
-- Integration: Postgres ב־Testcontainers + `HttpMessageHandler` מזויף שמגיש `tests/Fixtures/site/*.html` + publisher בזיכרון שמזין חזרה את ה־handler. מוודא: עץ, ratios, עומק, dedup, **ושעיבוד אותה הודעה פעמיים לא משנה ספירת שורות/מונים**. (אם Testcontainers נחסם ברשת — fallback ל־Postgres מה־compose דרך connection string מ־env.)
+**Tests (D):**
+- `UrlNormalizer`: relative (`../a`, `/a`, `?q=`), fragment dropped, bare `#`, lower-case scheme / host, default port, empty path → `/`, reject `mailto:` / `tel:` / `javascript:`, malformed href.
+- `DomainLinkRatio`: zero links → 0, mixed, all internal, `www.`, subdomain counts as external.
+- Integration: PostgreSQL in Testcontainers + a fake `HttpMessageHandler` serving `tests/Fixtures/site/*.html` + an in-memory publisher feeding the handler. Verifies: tree, ratios, depth, de-dup, **and that processing the same message twice does not change row counts or counters**. (If Testcontainers is blocked by the network — fall back to the Compose PostgreSQL through a connection string from the environment.)
 
-### שלב 2 — אינטגרציה (2:45–3:30)
-מיזוג, השלמת `docker-compose.yml` (api, worker, web), `docker compose up --build`, תיקוני e2e.
+### Phase 2 — integration (2:45–3:30)
+Merge, complete `docker-compose.yml` (api, worker, web), `docker compose up --build`, end-to-end fixes.
 
-### שלב 3 — README וסיכום (3:30–4:00)
-README: הרצה, ארכיטקטורה (דיאגרמת mermaid), message schema, idempotency, retry/transient, DLQ, מודל SQL ואינדקסים, הנחות, מה נבנה קודם ולמה, מה נחתך, מה הלאה. + סיכום קצר להגשה.
+### Phase 3 — README and summary (3:30–4:00)
+README: how to run, architecture (mermaid diagram), message schema, idempotency, retry / transient, DLQ, SQL model and indexes, assumptions, what was built first and why, what was cut, what is next. Plus a short submission summary.
 
-## מה נחתך במודע (ל־README)
-Transactional outbox; reaper ל־jobs תקועים; SSE/SignalR; robots.txt ו־rate limiting לכל host; הגנת SSRF (חסימת IP פרטיים); רינדור JavaScript; auth; keyset pagination; OpenTelemetry/metrics; ביטול שעוצר בקשות HTTP שכבר רצות.
+## Deliberately cut (for the README)
+Transactional outbox; reaper for stuck jobs; SSE / SignalR; robots.txt and per-host rate limiting; SSRF protection (blocking private IPs); JavaScript rendering; auth; keyset pagination; OpenTelemetry / metrics; a cancel that aborts HTTP requests already in flight.
 
-**סדר חיתוך אם נגמר הזמן:** links endpoint → cancel → CI → Testcontainers (להשאיר integration מול fake store) → web ב־compose (להריץ `npm run dev`).
+**Cut order if time runs out:** links endpoint → cancel → CI → Testcontainers (keep integration against a fake store) → web in Compose (run `npm run dev` instead).
 
 ## Verification
-1. `dotnet build` + `dotnet test` — unit + integration ירוקים.
-2. `docker compose up --build` → כל השירותים healthy; `curl localhost:8080/health/ready` ו־worker `:8081/health/ready`.
-3. UI ב־`http://localhost:3000`: להתחיל crawl על `https://example.com` ועל אתר עם קישורים רבים (depth 2) → progress מתעדכן → `Completed` → עץ עם ratios → מופיע בהיסטוריה.
-4. Idempotency: לפרסם ידנית הודעה כפולה דרך RabbitMQ management (`:15672`) → `SELECT count(*)` על pages/edges לא משתנה.
-5. DLQ: לפרסם JSON שבור → מופיע ב־`crawl.page-tasks.dlq`.
-6. Retry: `docker compose stop postgres` באמצע job → הודעות עוברות ל־retry queue; אחרי `start` ה־job מסתיים.
-7. Cancel באמצע ריצה → סטטוס `Canceled`, התור מתרוקן בלי עיבוד.
+1. `dotnet build` + `dotnet test` — unit + integration green.
+2. `docker compose up --build` → all services healthy; `curl localhost:8080/health/ready` and worker `:8081/health/ready`.
+3. UI at `http://localhost:3000`: start a crawl on `https://example.com` and on a link-heavy site (depth 2) → progress updates → `Completed` → tree with ratios → appears in history.
+4. Idempotency: publish a duplicate message by hand through RabbitMQ management (`:15672`) → `SELECT count(*)` on pages / edges does not change.
+5. DLQ: publish broken JSON → it appears in `crawl.page-tasks.dlq`.
+6. Retry: `docker compose stop postgres` mid-job → messages move to the retry queue; after `start` the job finishes.
+7. Cancel mid-run → status `Canceled`, the queue drains without processing.

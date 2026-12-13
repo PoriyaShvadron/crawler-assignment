@@ -1,0 +1,229 @@
+using Crawler.Domain.Jobs;
+using Npgsql;
+
+namespace Crawler.Infrastructure.Persistence;
+
+public sealed record TaskContext(JobStatus JobStatus, int MaxDepth, string StartHost, PageStatus PageStatus);
+
+public sealed record QueuedPage(Guid PageId, string Url, int Depth);
+
+public sealed record OutgoingLink(string Url, bool IsInternal);
+
+public sealed record PageResult(
+    Guid JobId,
+    Guid PageId,
+    int Depth,
+    PageStatus Status,
+    int? HttpStatus,
+    string? Error,
+    IReadOnlyList<OutgoingLink> Links)
+{
+    public int TotalLinks => Links.Count;
+    public int InternalLinks => Links.Count(l => l.IsInternal);
+}
+
+/// <param name="Applied">False when another delivery already recorded this page, or the job is no longer running.</param>
+public sealed record PageCompletion(bool Applied, IReadOnlyList<QueuedPage> NewPages, JobStatus JobStatus)
+{
+    public static PageCompletion NotApplied(JobStatus status) => new(false, [], status);
+}
+
+/// <summary>
+/// Write side of the crawl, in hand-written SQL because idempotency lives in the statements themselves:
+/// unique keys + ON CONFLICT DO NOTHING + status-guarded transitions.
+/// </summary>
+public sealed class CrawlStore(NpgsqlDataSource dataSource)
+{
+    /// <summary>Moves the job Pending → Running (first task wins) and returns what the handler needs to decide.</summary>
+    public async Task<TaskContext?> BeginTaskAsync(Guid jobId, Guid pageId, CancellationToken ct)
+    {
+        const string sql = """
+            UPDATE jobs SET status = 'Running', started_at = now() WHERE id = @job AND status = 'Pending';
+
+            SELECT j.status, j.max_depth, j.start_host, p.status
+            FROM jobs j JOIN pages p ON p.job_id = j.id
+            WHERE j.id = @job AND p.id = @page;
+            """;
+
+        await using var command = dataSource.CreateCommand(sql);
+        command.Parameters.AddWithValue("job", jobId);
+        command.Parameters.AddWithValue("page", pageId);
+
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+
+        return new TaskContext(
+            Enum.Parse<JobStatus>(reader.GetString(0)),
+            reader.GetInt32(1),
+            reader.GetString(2),
+            Enum.Parse<PageStatus>(reader.GetString(3)));
+    }
+
+    /// <summary>Children whose task may have been lost (crash between commit and publish of the parent).</summary>
+    public async Task<IReadOnlyList<QueuedPage>> GetQueuedChildrenAsync(Guid parentPageId, CancellationToken ct)
+    {
+        const string sql = "SELECT id, url, depth FROM pages WHERE parent_page_id = @parent AND status = 'Queued'";
+
+        await using var command = dataSource.CreateCommand(sql);
+        command.Parameters.AddWithValue("parent", parentPageId);
+        return await ReadQueuedPagesAsync(command, ct);
+    }
+
+    /// <summary>
+    /// Records the outcome of one page in a single transaction, serialized per job by a row lock:
+    /// page result, edges, newly discovered child pages (bounded by the job's page budget),
+    /// progress counters and, when nothing is left, job completion.
+    /// </summary>
+    public async Task<PageCompletion> CompletePageAsync(PageResult result, int maxDepth, CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await using var tx = await connection.BeginTransactionAsync(ct);
+
+        var job = await LockJobAsync(connection, tx, result.JobId, ct);
+        if (job is null || job.Status.IsTerminal()) return PageCompletion.NotApplied(job?.Status ?? JobStatus.Failed);
+
+        if (!await TryMarkPageDoneAsync(connection, tx, result, ct)) return PageCompletion.NotApplied(job.Status);
+
+        await InsertEdgesAsync(connection, tx, result, ct);
+
+        IReadOnlyList<QueuedPage> newPages = [];
+        var budget = job.MaxPages - job.PagesTotal;
+        if (result.Status == PageStatus.Crawled && result.Depth < maxDepth && budget > 0)
+        {
+            newPages = await InsertChildPagesAsync(connection, tx, result, budget, ct);
+        }
+
+        var status = await UpdateJobProgressAsync(connection, tx, job, result, newPages.Count, ct);
+        await tx.CommitAsync(ct);
+        return new PageCompletion(true, newPages, status);
+    }
+
+    private sealed record LockedJob(JobStatus Status, int MaxPages, int PagesTotal, int PagesProcessed);
+
+    private static async Task<LockedJob?> LockJobAsync(NpgsqlConnection connection, NpgsqlTransaction tx, Guid jobId, CancellationToken ct)
+    {
+        const string sql = "SELECT status, max_pages, pages_total, pages_processed FROM jobs WHERE id = @job FOR UPDATE";
+
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        command.Parameters.AddWithValue("job", jobId);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+
+        return new LockedJob(Enum.Parse<JobStatus>(reader.GetString(0)), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3));
+    }
+
+    /// <summary>The status guard makes a duplicate delivery a no-op and keeps the counters exact.</summary>
+    private static async Task<bool> TryMarkPageDoneAsync(NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, CancellationToken ct)
+    {
+        const string sql = """
+            UPDATE pages
+            SET status = @status, http_status = @http, error = @error,
+                total_links = @total, internal_links = @internal, domain_link_ratio = @ratio, crawled_at = now()
+            WHERE id = @page AND status = 'Queued'
+            """;
+
+        var ratio = new Domain.Urls.LinkRatio(result.TotalLinks, result.InternalLinks).Value;
+
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        command.Parameters.AddWithValue("page", result.PageId);
+        command.Parameters.AddWithValue("status", result.Status.ToString());
+        command.Parameters.AddWithValue("http", (object?)result.HttpStatus ?? DBNull.Value);
+        command.Parameters.AddWithValue("error", (object?)result.Error ?? DBNull.Value);
+        command.Parameters.AddWithValue("total", result.TotalLinks);
+        command.Parameters.AddWithValue("internal", result.InternalLinks);
+        command.Parameters.AddWithValue("ratio", ratio);
+        return await command.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    private static async Task InsertEdgesAsync(NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, CancellationToken ct)
+    {
+        if (result.Links.Count == 0) return;
+
+        const string sql = """
+            INSERT INTO edges (job_id, from_page_id, target_url, is_internal)
+            SELECT @job, @page, l.url, l.is_internal
+            FROM unnest(@urls, @internals) AS l(url, is_internal)
+            ON CONFLICT DO NOTHING
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        command.Parameters.AddWithValue("job", result.JobId);
+        command.Parameters.AddWithValue("page", result.PageId);
+        command.Parameters.AddWithValue("urls", result.Links.Select(l => l.Url).ToArray());
+        command.Parameters.AddWithValue("internals", result.Links.Select(l => l.IsInternal).ToArray());
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>
+    /// Inserts internal links not seen before in this job, in document order, up to the remaining page budget.
+    /// Only rows actually inserted are returned, so only they get a task published.
+    /// </summary>
+    private static async Task<IReadOnlyList<QueuedPage>> InsertChildPagesAsync(
+        NpgsqlConnection connection, NpgsqlTransaction tx, PageResult result, int budget, CancellationToken ct)
+    {
+        var candidates = result.Links.Where(l => l.IsInternal).Select(l => l.Url).ToArray();
+        if (candidates.Length == 0) return [];
+
+        const string sql = """
+            INSERT INTO pages (id, job_id, url, normalized_url, depth, parent_page_id, status,
+                               total_links, internal_links, domain_link_ratio)
+            SELECT gen_random_uuid(), @job, c.url, c.url, @depth, @page, 'Queued', 0, 0, 0
+            FROM unnest(@urls) WITH ORDINALITY AS c(url, ord)
+            WHERE NOT EXISTS (SELECT 1 FROM pages p WHERE p.job_id = @job AND p.normalized_url = c.url)
+            ORDER BY c.ord
+            LIMIT @budget
+            ON CONFLICT (job_id, normalized_url) DO NOTHING
+            RETURNING id, url, depth
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        command.Parameters.AddWithValue("job", result.JobId);
+        command.Parameters.AddWithValue("page", result.PageId);
+        command.Parameters.AddWithValue("depth", result.Depth + 1);
+        command.Parameters.AddWithValue("urls", candidates);
+        command.Parameters.AddWithValue("budget", budget);
+        return await ReadQueuedPagesAsync(command, ct);
+    }
+
+    private static async Task<JobStatus> UpdateJobProgressAsync(
+        NpgsqlConnection connection, NpgsqlTransaction tx, LockedJob job, PageResult result, int newPages, CancellationToken ct)
+    {
+        var total = job.PagesTotal + newPages;
+        var processed = job.PagesProcessed + 1;
+        var rootFailed = result.Depth == 0 && result.Status != PageStatus.Crawled;
+
+        var status = rootFailed ? JobStatus.Failed
+            : processed >= total ? JobStatus.Completed
+            : job.Status;
+        var failureReason = rootFailed ? $"Start URL could not be crawled: {result.Error ?? result.Status.ToString()}" : null;
+
+        const string sql = """
+            UPDATE jobs
+            SET pages_total = @total, pages_processed = @processed, status = @status,
+                failure_reason = COALESCE(@reason, failure_reason),
+                completed_at = CASE WHEN @finished THEN now() ELSE completed_at END
+            WHERE id = @job
+            """;
+
+        await using var command = new NpgsqlCommand(sql, connection, tx);
+        command.Parameters.AddWithValue("job", result.JobId);
+        command.Parameters.AddWithValue("total", total);
+        command.Parameters.AddWithValue("processed", processed);
+        command.Parameters.AddWithValue("status", status.ToString());
+        command.Parameters.Add(new NpgsqlParameter("reason", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)failureReason ?? DBNull.Value });
+        command.Parameters.AddWithValue("finished", status.IsTerminal());
+        await command.ExecuteNonQueryAsync(ct);
+        return status;
+    }
+
+    private static async Task<IReadOnlyList<QueuedPage>> ReadQueuedPagesAsync(NpgsqlCommand command, CancellationToken ct)
+    {
+        var pages = new List<QueuedPage>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            pages.Add(new QueuedPage(reader.GetGuid(0), reader.GetString(1), reader.GetInt32(2)));
+        }
+        return pages;
+    }
+}

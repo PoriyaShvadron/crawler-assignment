@@ -1,0 +1,170 @@
+using System.Text.Json;
+using Crawler.Infrastructure.Messaging;
+using Crawler.Worker.Crawling;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+
+namespace Crawler.Worker.Messaging;
+
+public sealed class ConsumerState : IHealthCheck
+{
+    public volatile bool IsConsuming;
+
+    public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken ct = default) =>
+        Task.FromResult(IsConsuming ? HealthCheckResult.Healthy() : HealthCheckResult.Unhealthy("Not consuming from the task queue."));
+}
+
+/// <summary>
+/// Consumes <c>crawl.page-tasks</c> with manual acks.
+///   success                      -> ack
+///   poison (can never succeed)   -> reject without requeue -> DLQ
+///   any other failure (transient)-> re-publish to the delayed retry queue with x-attempt+1, then ack;
+///                                   after MaxAttempts -> reject -> DLQ
+/// </summary>
+public sealed class PageTaskConsumer(
+    RabbitConnection connection,
+    RabbitPageTaskPublisher publisher,
+    IServiceScopeFactory scopes,
+    ConsumerState state,
+    ILogger<PageTaskConsumer> logger) : BackgroundService
+{
+    private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(5);
+    private IChannel? _channel;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await StartConsumingAsync(stoppingToken);
+                state.IsConsuming = true;
+                logger.LogInformation("Consuming {Queue} (prefetch {Prefetch})", RabbitTopology.TaskQueue, connection.Options.Prefetch);
+                await Task.Delay(Timeout.Infinite, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                state.IsConsuming = false;
+                logger.LogWarning(ex, "Could not start consuming; retrying in {Delay}", ReconnectDelay);
+                await Task.Delay(ReconnectDelay, stoppingToken).ContinueWith(_ => { }, CancellationToken.None);
+            }
+        }
+        state.IsConsuming = false;
+    }
+
+    private async Task StartConsumingAsync(CancellationToken ct)
+    {
+        var options = connection.Options;
+        var conn = await connection.GetAsync(ct);
+        _channel = await conn.CreateChannelAsync(
+            new CreateChannelOptions(publisherConfirmationsEnabled: false, publisherConfirmationTrackingEnabled: false,
+                consumerDispatchConcurrency: options.Prefetch), ct);
+
+        await RabbitTopology.DeclareAsync(_channel, options, ct);
+        await _channel.BasicQosAsync(prefetchSize: 0, prefetchCount: options.Prefetch, global: false, ct);
+
+        var consumer = new AsyncEventingBasicConsumer(_channel);
+        consumer.ReceivedAsync += (_, delivery) => OnReceivedAsync(_channel, delivery, ct);
+        await _channel.BasicConsumeAsync(RabbitTopology.TaskQueue, autoAck: false, consumer, ct);
+    }
+
+    private async Task OnReceivedAsync(IChannel channel, BasicDeliverEventArgs delivery, CancellationToken ct)
+    {
+        var attempt = ReadAttempt(delivery.BasicProperties);
+        try
+        {
+            var task = Deserialize(delivery.Body);
+            using var scope = logger.BeginScope(new Dictionary<string, object>
+            {
+                ["JobId"] = task.JobId,
+                ["PageId"] = task.PageId,
+                ["CorrelationId"] = task.CorrelationId,
+                ["Attempt"] = attempt
+            });
+
+            await using var services = scopes.CreateAsyncScope();
+            await services.ServiceProvider.GetRequiredService<PageTaskHandler>().HandleAsync(task, ct);
+            await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, ct);
+        }
+        catch (PoisonMessageException ex)
+        {
+            logger.LogError(ex, "Poison message {MessageId} dead-lettered: {Reason}", delivery.BasicProperties.MessageId, ex.Message);
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false, CancellationToken.None);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: true, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            await RetryOrDeadLetterAsync(channel, delivery, attempt, ex);
+        }
+    }
+
+    private async Task RetryOrDeadLetterAsync(IChannel channel, BasicDeliverEventArgs delivery, int attempt, Exception error)
+    {
+        var props = delivery.BasicProperties;
+        if (attempt >= connection.Options.MaxAttempts)
+        {
+            logger.LogError(error, "Message {MessageId} failed {Attempt} times; dead-lettered", props.MessageId, attempt);
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false, CancellationToken.None);
+            return;
+        }
+
+        try
+        {
+            logger.LogWarning(error, "Message {MessageId} failed on attempt {Attempt}; scheduling retry", props.MessageId, attempt);
+            await publisher.PublishRetryAsync(delivery.Body.ToArray(), props.MessageId, props.CorrelationId, attempt + 1, CancellationToken.None);
+            await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false, CancellationToken.None);
+        }
+        catch (Exception publishError)
+        {
+            // Broker trouble: hand the message back untouched rather than lose it.
+            logger.LogError(publishError, "Could not schedule retry for {MessageId}; requeueing", props.MessageId);
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: true, CancellationToken.None);
+        }
+    }
+
+    private static CrawlPageTask Deserialize(ReadOnlyMemory<byte> body)
+    {
+        CrawlPageTask? task;
+        try
+        {
+            task = JsonSerializer.Deserialize<CrawlPageTask>(body.Span, MessageJson.Options);
+        }
+        catch (JsonException ex)
+        {
+            throw new PoisonMessageException($"Malformed JSON: {ex.Message}");
+        }
+
+        if (task is null) throw new PoisonMessageException("Empty message body.");
+        if (task.SchemaVersion != CrawlPageTask.CurrentSchemaVersion)
+            throw new PoisonMessageException($"Unsupported schemaVersion {task.SchemaVersion}.");
+        if (task.JobId == Guid.Empty || task.PageId == Guid.Empty || task.Depth < 0 ||
+            !Uri.TryCreate(task.Url, UriKind.Absolute, out _))
+            throw new PoisonMessageException("Message is missing jobId, pageId, url or has a negative depth.");
+        return task;
+    }
+
+    private static int ReadAttempt(IReadOnlyBasicProperties properties)
+    {
+        if (properties.Headers is not null &&
+            properties.Headers.TryGetValue(RabbitTopology.AttemptHeader, out var value) && value is not null)
+        {
+            try { return Math.Max(1, Convert.ToInt32(value)); }
+            catch (Exception) { /* fall through */ }
+        }
+        return 1;
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await base.StopAsync(cancellationToken);
+        if (_channel is not null) await _channel.DisposeAsync();
+    }
+}

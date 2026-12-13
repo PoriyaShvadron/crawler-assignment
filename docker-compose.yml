@@ -1,0 +1,50 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: crawler
+      POSTGRES_USER: crawler
+      POSTGRES_PASSWORD: crawler
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crawler -d crawler"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    ports: ["5672:5672", "15672:15672"] # 15672 = management UI (guest/guest)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build: { context: ., dockerfile: src/Crawler.Api/Dockerfile }
+    environment: &app-env
+      ConnectionStrings__Postgres: Host=postgres;Port=5432;Database=crawler;Username=crawler;Password=crawler
+      RabbitMq__Host: rabbitmq
+    ports: ["8080:8080"]
+    depends_on: &app-deps
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  worker:
+    build: { context: ., dockerfile: src/Crawler.Worker/Dockerfile }
+    environment: *app-env
+    ports: ["8081:8080"] # health endpoints only
+    depends_on:
+      <<: *app-deps
+      api: { condition: service_started } # the API applies the DB migrations
+    # scale out with: docker compose up --scale worker=3 (remove the ports mapping first)
+
+  web:
+    build: { context: web }
+    ports: ["3000:80"]
+    depends_on: [api]
+
+volumes:
+  pgdata:

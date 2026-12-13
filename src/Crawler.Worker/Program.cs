@@ -1,0 +1,58 @@
+﻿using Crawler.Infrastructure;
+using Crawler.Worker.Crawling;
+using Crawler.Worker.Messaging;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Http.Resilience;
+using Polly;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Logging.ClearProviders().AddJsonConsole(o =>
+{
+    o.IncludeScopes = true; // JobId / PageId / CorrelationId on every line
+    o.UseUtcTimestamp = true;
+});
+
+builder.Services.AddCrawlerInfrastructure(builder.Configuration);
+
+var crawl = builder.Configuration.GetSection(CrawlOptions.SectionName).Get<CrawlOptions>() ?? new CrawlOptions();
+builder.Services.Configure<CrawlOptions>(builder.Configuration.GetSection(CrawlOptions.SectionName));
+
+builder.Services
+    .AddHttpClient<IPageFetcher, HttpPageFetcher>(http =>
+    {
+        http.Timeout = Timeout.InfiniteTimeSpan; // timeouts are owned by the pipeline + fetcher
+        http.DefaultRequestHeaders.UserAgent.ParseAdd(crawl.UserAgent);
+        http.DefaultRequestHeaders.Accept.ParseAdd("text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AllowAutoRedirect = true,
+        MaxAutomaticRedirections = 5,
+        AutomaticDecompression = System.Net.DecompressionMethods.All
+    })
+    .AddResilienceHandler("page-fetch", pipeline =>
+    {
+        // Transient = 5xx, 408, 429, network errors and per-attempt timeouts (HttpRetryStrategyOptions defaults).
+        pipeline.AddRetry(new HttpRetryStrategyOptions
+        {
+            MaxRetryAttempts = crawl.MaxRetries,
+            BackoffType = DelayBackoffType.Exponential,
+            Delay = TimeSpan.FromMilliseconds(500),
+            UseJitter = true
+        });
+        pipeline.AddTimeout(TimeSpan.FromSeconds(crawl.AttemptTimeoutSeconds));
+    });
+
+builder.Services.AddTransient<PageTaskHandler>();
+builder.Services.AddSingleton<ConsumerState>();
+builder.Services.AddHostedService<PageTaskConsumer>();
+builder.Services.AddHealthChecks()
+    .AddCheck<ConsumerState>("consumer", tags: [DependencyInjection.ReadyTag]);
+
+var app = builder.Build();
+
+app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
+app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = c => c.Tags.Contains(DependencyInjection.ReadyTag) });
+
+app.Run();
